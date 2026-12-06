@@ -56,3 +56,66 @@ coverage:
 [positional-arguments]
 mutants *args:
     cargo +stable mutants "$@"
+
+# Prepare a release commit and annotated tag (e.g. `just release 0.2.0`); prints the push command.
+release version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    version="{{ version }}"
+    version="${version#v}"
+    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+        printf 'Invalid semver version: %s (expected e.g. 0.2.0)\n' "$version" >&2
+        exit 1
+    fi
+    tag="v$version"
+
+    branch="$(git rev-parse --abbrev-ref HEAD)"
+    if [[ "$branch" != "main" ]]; then
+        printf 'Release must run on main (currently on %s)\n' "$branch" >&2
+        exit 1
+    fi
+    if [[ -n "$(git status --porcelain)" ]]; then
+        printf 'Working tree must be clean before releasing\n' >&2
+        exit 1
+    fi
+    git fetch --tags origin main
+    if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+        printf 'Local main is not in sync with origin/main\n' >&2
+        exit 1
+    fi
+    if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+        printf 'Tag %s already exists\n' "$tag" >&2
+        exit 1
+    fi
+
+    python3 - "$version" <<'PY'
+    import pathlib, re, sys, tomllib
+
+    new_version = sys.argv[1]
+    cargo_toml = pathlib.Path("Cargo.toml")
+    text = cargo_toml.read_text(encoding="utf-8")
+    current = tomllib.loads(text)["package"]["version"]
+    if current == new_version:
+        sys.exit(f"Cargo.toml is already at version {new_version}")
+
+    updated, count = re.subn(
+        r'(?m)^(\[package\][\s\S]*?^version\s*=\s*")([^"]+)(")',
+        lambda m: f"{m.group(1)}{new_version}{m.group(3)}",
+        text,
+        count=1,
+    )
+    if count != 1:
+        sys.exit("Failed to update [package].version in Cargo.toml")
+    cargo_toml.write_text(updated, encoding="utf-8")
+    PY
+
+    cargo +stable update --workspace --offline
+    cargo +stable update --manifest-path fuzz/Cargo.toml --package archlens --offline
+    just check
+
+    git add Cargo.toml Cargo.lock fuzz/Cargo.lock
+    git commit -m "Release $version"
+    git tag -a "$tag" -m "Release $version"
+
+    printf '\nPrepared %s (%s). To publish, run:\n  git push origin main %s\n' "$tag" "$(git rev-parse --short HEAD)" "$tag"
