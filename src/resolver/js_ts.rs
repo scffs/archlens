@@ -3,7 +3,7 @@ pub(super) mod imports;
 pub use self::imports::{AliasFallback, resolve_js_ts_import_with_aliases};
 pub use crate::resolver::web_defaults::resolve_js_ts_import;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -69,9 +69,17 @@ fn collect_export_entries(exports: &Value, out: &mut Vec<String>) {
 /// Load a `tsconfig.json` / `jsconfig.json`, supporting JSONC, `extends`, and project `references`
 /// (including generated configs explicitly referenced by the project).
 pub fn load_tsconfig(root: &Path, abs_path: &Path, dir: &str) -> Option<TsConfigInfo> {
+    let canonical_root = root.canonicalize().ok()?;
+    let canonical_path = resolve_tsconfig_target(&canonical_root, abs_path)?;
     let mut base_dir: Option<String> = None;
     let mut paths: Vec<(String, Vec<String>)> = Vec::new();
-    load_tsconfig_chain(root, abs_path, 0, &mut base_dir, &mut paths);
+    load_tsconfig_chain(
+        &canonical_root,
+        &canonical_path,
+        0,
+        &mut base_dir,
+        &mut paths,
+    );
 
     let has_base_url = base_dir.is_some();
     let resolved_base = base_dir.unwrap_or_else(|| dir.to_string());
@@ -88,8 +96,13 @@ pub fn load_tsconfig(root: &Path, abs_path: &Path, dir: &str) -> Option<TsConfig
     })
 }
 
+fn resolve_tsconfig_target(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let canonical = candidate.canonicalize().ok()?;
+    (canonical.starts_with(canonical_root) && canonical.is_file()).then_some(canonical)
+}
+
 fn load_tsconfig_chain(
-    root: &Path,
+    canonical_root: &Path,
     abs_path: &Path,
     depth: usize,
     base_dir: &mut Option<String>,
@@ -108,7 +121,7 @@ fn load_tsconfig_chain(
 
     let cfg_dir = abs_path
         .parent()
-        .map_or_else(String::new, |p| normalize_rel_path(root, p));
+        .map_or_else(String::new, |p| normalize_rel_path(canonical_root, p));
 
     // Follow `extends` chain.
     if let Some(extends_val) = json.get("extends").and_then(Value::as_str)
@@ -119,8 +132,14 @@ fn load_tsconfig_chain(
         if !target.is_file() && target.extension().is_none() {
             target.set_extension("json");
         }
-        if target.starts_with(root) && target.is_file() {
-            load_tsconfig_chain(root, &target, depth + 1, base_dir, paths);
+        if let Some(canonical_target) = resolve_tsconfig_target(canonical_root, &target) {
+            load_tsconfig_chain(
+                canonical_root,
+                &canonical_target,
+                depth + 1,
+                base_dir,
+                paths,
+            );
         }
     }
 
@@ -136,9 +155,15 @@ fn load_tsconfig_chain(
                 } else if !target.is_file() && target.extension().is_none() {
                     target.set_extension("json");
                 }
-                if target.starts_with(root) && target.is_file() {
+                if let Some(canonical_target) = resolve_tsconfig_target(canonical_root, &target) {
                     let mut ref_paths = Vec::new();
-                    load_tsconfig_chain(root, &target, depth + 1, &mut None, &mut ref_paths);
+                    load_tsconfig_chain(
+                        canonical_root,
+                        &canonical_target,
+                        depth + 1,
+                        &mut None,
+                        &mut ref_paths,
+                    );
                     for (pattern, targets) in ref_paths {
                         // The referenced config has already made its targets repository-relative.
                         if !paths.iter().any(|(existing, _)| existing == &pattern) {

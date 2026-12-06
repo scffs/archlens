@@ -90,14 +90,25 @@ impl LanguageParser for JsTsParser {
     }
 }
 
+pub(crate) fn ts_language_for_path(rel_path: &str) -> TsLanguage {
+    if is_tsx_path(rel_path) {
+        tree_sitter_typescript::LANGUAGE_TSX.into()
+    } else {
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+    }
+}
+
+fn is_tsx_path(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsx"))
+}
+
 pub(super) struct TypeScriptParser;
 
 impl LanguageParser for TypeScriptParser {
     fn parse(&self, rel_path: &str, source: &str, include_tests: bool) -> Result<ParsedFile> {
-        let is_tsx = Path::new(rel_path)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("tsx"));
-        JsTsParser::typescript(is_tsx).parse(rel_path, source, include_tests)
+        JsTsParser::typescript(is_tsx_path(rel_path)).parse(rel_path, source, include_tests)
     }
 }
 
@@ -114,7 +125,7 @@ impl LanguageParser for VueParser {
 
         let blocks = extract_vue_script_blocks(source);
         for block in &blocks {
-            let parser = match block.lang.as_str() {
+            let parser = match block.lang {
                 "tsx" => JsTsParser::typescript(true),
                 "ts" => JsTsParser::typescript(false),
                 _ => JsTsParser::javascript(),
@@ -153,13 +164,13 @@ impl LanguageParser for VueParser {
     }
 }
 
-struct ScriptBlock {
-    lang: String,
-    content: String,
-    start_line_offset: usize,
+pub(crate) struct ScriptBlock {
+    pub(crate) lang: &'static str,
+    pub(crate) content: String,
+    pub(crate) start_line_offset: usize,
 }
 
-fn extract_vue_script_blocks(source: &str) -> Vec<ScriptBlock> {
+pub(crate) fn extract_vue_script_blocks(source: &str) -> Vec<ScriptBlock> {
     let mut blocks = Vec::new();
     let lower = source.to_ascii_lowercase();
     let mut search_pos = 0;
@@ -206,13 +217,13 @@ fn extract_vue_script_blocks(source: &str) -> Vec<ScriptBlock> {
     blocks
 }
 
-fn detect_script_lang(open_tag_lower: &str) -> String {
+fn detect_script_lang(open_tag_lower: &str) -> &'static str {
     if open_tag_lower.contains("lang=\"tsx\"") || open_tag_lower.contains("lang='tsx'") {
-        "tsx".to_string()
+        "tsx"
     } else if open_tag_lower.contains("lang=\"ts\"") || open_tag_lower.contains("lang='ts'") {
-        "ts".to_string()
+        "ts"
     } else {
-        "js".to_string()
+        "js"
     }
 }
 

@@ -140,3 +140,30 @@ fn base_url_stands_on_its_own_and_references_stay_in_the_project() {
     assert_eq!(config.paths, Vec::<(String, Vec<String>)>::new());
     assert!(load_tsconfig(&root, &root.join("empty.json"), "").is_none());
 }
+
+#[test]
+fn extends_and_references_block_parent_traversal_outside_project_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace/project");
+    write(
+        temp.path(),
+        "outside.json",
+        r#"{ "compilerOptions": { "paths": { "leaked/*": ["./secret/*"] } } }"#,
+    );
+    write(
+        &root,
+        "tsconfig.json",
+        r#"{
+            "extends": "../../outside.json",
+            "references": [{ "path": "../../outside.json" }],
+            "compilerOptions": { "paths": { "local/*": ["./src/*"] } }
+        }"#,
+    );
+
+    let config = load_tsconfig(&root, &root.join("tsconfig.json"), "").unwrap();
+    assert_eq!(
+        config.paths,
+        [("local/*".to_owned(), vec!["src/*".to_owned()])],
+        "paths from ../../outside.json must not be loaded"
+    );
+}

@@ -103,6 +103,121 @@ pub fn resolve_rust_import_direct(
     resolve_rust_import_inner(index, from_file, raw, false)
 }
 
+enum RustPathMatch<'a> {
+    /// Matched a concrete module file with trailing item/submodule segments.
+    Module { file: String, tail: &'a [&'a str] },
+    /// Fell back to the enclosing crate entry (`lib.rs`/`main.rs`) for `crate::...`.
+    CrateEntry { entry: String, tail: &'a [&'a str] },
+    /// Fell back to `from_file` itself for `self::...`.
+    SelfFile { file: String, tail: &'a [&'a str] },
+    /// Fell back to a parent module file (`super::...`) or external workspace crate entry.
+    DirectFile { file: String, tail: &'a [&'a str] },
+    /// Looks crate-local (`crate::`, `self::`, `super::`) but no matching file was found.
+    UnresolvedLocal,
+    /// Unmatched leading identifier (third-party / stdlib crate).
+    External(&'a str),
+}
+
+fn resolve_rust_path_core<'a>(
+    index: &ProjectIndex,
+    from_file: &str,
+    segments: &'a [&'a str],
+) -> RustPathMatch<'a> {
+    match segments[0] {
+        "crate" => {
+            let (src_dir, entry) = integration_test_crate_root(index, from_file).map_or_else(
+                || {
+                    (
+                        crate_src_dir_for(index, from_file),
+                        crate_entry_file_for(index, from_file),
+                    )
+                },
+                |(dir, main_file)| (dir, Some(main_file)),
+            );
+            if let Some((file, tail)) =
+                resolve_module_segments_with_tail(index, &src_dir, &segments[1..])
+            {
+                return RustPathMatch::Module { file, tail };
+            }
+            if let Some(entry) = entry {
+                return RustPathMatch::CrateEntry {
+                    entry,
+                    tail: &segments[1..],
+                };
+            }
+            RustPathMatch::UnresolvedLocal
+        }
+        "self" => {
+            let mod_dir = current_module_dir(from_file);
+            if let Some((file, tail)) =
+                resolve_module_segments_with_tail(index, &mod_dir, &segments[1..])
+            {
+                return RustPathMatch::Module { file, tail };
+            }
+            if index.known_files.contains(from_file) {
+                return RustPathMatch::SelfFile {
+                    file: from_file.to_string(),
+                    tail: &segments[1..],
+                };
+            }
+            RustPathMatch::UnresolvedLocal
+        }
+        "super" => {
+            let mut ups = 0usize;
+            while ups < segments.len() && segments[ups] == "super" {
+                ups += 1;
+            }
+            let mut base = current_module_dir(from_file);
+            for _ in 0..ups {
+                base = parent_dir(&base);
+            }
+            if let Some((file, tail)) =
+                resolve_module_segments_with_tail(index, &base, &segments[ups..])
+            {
+                return RustPathMatch::Module { file, tail };
+            }
+            // Parent module file itself (e.g. `use super::SharedType;`).
+            for candidate in [
+                format!("{base}.rs"),
+                join_posix(&base, "mod.rs"),
+                join_posix(&base, "lib.rs"),
+                join_posix(&base, "main.rs"),
+            ] {
+                if index.known_files.contains(&candidate) {
+                    return RustPathMatch::DirectFile {
+                        file: candidate,
+                        tail: &segments[ups..],
+                    };
+                }
+            }
+            RustPathMatch::UnresolvedLocal
+        }
+        first => {
+            if let Some(krate) = index.rust_crates.get(first) {
+                if let Some((file, tail)) =
+                    resolve_module_segments_with_tail(index, &krate.src_dir, &segments[1..])
+                {
+                    return RustPathMatch::Module { file, tail };
+                }
+                if let Some(entry) = krate.lib_entry.clone().or_else(|| krate.bin_entry.clone()) {
+                    return RustPathMatch::DirectFile {
+                        file: entry,
+                        tail: &segments[1..],
+                    };
+                }
+            }
+            // Local child module path without `self::`/`crate::` prefix (common in `main.rs` / `lib.rs`,
+            // e.g. `controllers::setup::openapi()` or `telemetry::init(...)`).
+            let mod_dir = current_module_dir(from_file);
+            if let Some((file, tail)) = resolve_module_segments_with_tail(index, &mod_dir, segments)
+            {
+                return RustPathMatch::Module { file, tail };
+            }
+            RustPathMatch::External(first)
+        }
+    }
+}
+
 /// Resolve a Rust path specifier directly to its target file plus any remaining path segments
 /// (inline submodules and/or symbol name) and whether the path ended with `::*`.
 ///
@@ -122,101 +237,17 @@ pub fn resolve_rust_import_with_tail(
     if segments.is_empty() {
         return None;
     }
-    let to_owned_tail =
-        |tail: &[&str]| -> Vec<String> { tail.iter().map(|s| (*s).to_string()).collect() };
 
-    match segments[0] {
-        "crate" => {
-            let (src_dir, entry) = integration_test_crate_root(index, from_file).map_or_else(
-                || {
-                    (
-                        crate_src_dir_for(index, from_file),
-                        crate_entry_file_for(index, from_file),
-                    )
-                },
-                |(dir, main_file)| (dir, Some(main_file)),
-            );
-            if let Some((found, tail)) =
-                resolve_module_segments_with_tail(index, &src_dir, &segments[1..])
-            {
-                return Some((found, to_owned_tail(tail), is_wildcard));
-            }
-            let entry = entry?;
-            let tail = to_owned_tail(&segments[1..]);
-            if tail.is_empty() || is_wildcard {
-                return Some((entry, tail, is_wildcard));
-            }
-            let sym = tail[0].as_str();
-            if index.file_declares_symbol(&entry, sym)
-                || resolve_reexport_symbol(index, &entry, sym).is_some()
-                || index.known_files.contains(&entry)
-            {
-                return Some((entry, tail, is_wildcard));
-            }
-            None
-        }
-        "self" => {
-            let mod_dir = current_module_dir(from_file);
-            if let Some((found, tail)) =
-                resolve_module_segments_with_tail(index, &mod_dir, &segments[1..])
-            {
-                return Some((found, to_owned_tail(tail), is_wildcard));
-            }
-            if index.known_files.contains(from_file) {
-                return Some((
-                    from_file.to_string(),
-                    to_owned_tail(&segments[1..]),
-                    is_wildcard,
-                ));
-            }
-            None
-        }
-        "super" => {
-            let mut ups = 0usize;
-            while ups < segments.len() && segments[ups] == "super" {
-                ups += 1;
-            }
-            let mut base = current_module_dir(from_file);
-            for _ in 0..ups {
-                base = parent_dir(&base);
-            }
-            if let Some((found, tail)) =
-                resolve_module_segments_with_tail(index, &base, &segments[ups..])
-            {
-                return Some((found, to_owned_tail(tail), is_wildcard));
-            }
-            for candidate in [
-                format!("{base}.rs"),
-                join_posix(&base, "mod.rs"),
-                join_posix(&base, "lib.rs"),
-                join_posix(&base, "main.rs"),
-            ] {
-                if index.known_files.contains(&candidate) {
-                    return Some((candidate, to_owned_tail(&segments[ups..]), is_wildcard));
-                }
-            }
-            None
-        }
-        first => {
-            if let Some(krate) = index.rust_crates.get(first) {
-                if let Some((found, tail)) =
-                    resolve_module_segments_with_tail(index, &krate.src_dir, &segments[1..])
-                {
-                    return Some((found, to_owned_tail(tail), is_wildcard));
-                }
-                if let Some(entry) = krate.lib_entry.clone().or_else(|| krate.bin_entry.clone()) {
-                    return Some((entry, to_owned_tail(&segments[1..]), is_wildcard));
-                }
-            }
-            let mod_dir = current_module_dir(from_file);
-            if let Some((found, tail)) =
-                resolve_module_segments_with_tail(index, &mod_dir, &segments)
-            {
-                return Some((found, to_owned_tail(tail), is_wildcard));
-            }
-            None
-        }
-    }
+    let (file, tail) = match resolve_rust_path_core(index, from_file, &segments) {
+        RustPathMatch::Module { file, tail }
+        | RustPathMatch::SelfFile { file, tail }
+        | RustPathMatch::DirectFile { file, tail } => (file, tail),
+        RustPathMatch::CrateEntry { entry, tail } => (entry, tail),
+        RustPathMatch::UnresolvedLocal | RustPathMatch::External(_) => return None,
+    };
+
+    let owned_tail = tail.iter().map(|s| (*s).to_string()).collect();
+    Some((file, owned_tail, is_wildcard))
 }
 
 fn resolve_rust_import_inner(
@@ -240,126 +271,44 @@ fn resolve_rust_import_inner(
         return ResolveOutcome::External(String::new());
     }
 
-    match segments[0] {
-        "crate" => {
-            let src_dir = crate_src_dir_for(index, from_file);
-            if let Some((found, tail)) =
-                resolve_module_segments_with_tail(index, &src_dir, &segments[1..])
-            {
-                let target = if follow_reexports {
-                    follow_reexport_chain(index, &found, tail)
-                } else {
-                    found
-                };
-                return ResolveOutcome::Internal(target);
-            }
-            // Only resolve to crate entry (`lib.rs`/`main.rs`) if the referenced symbol is actually
-            // declared or re-exported there — never as a blind fallback that creates false cycles.
-            if let Some(entry) = crate_entry_file_for(index, from_file) {
-                if let Some(sym) = segments.get(1) {
-                    if follow_reexports
-                        && let Some(reexp) = resolve_reexport_symbol(index, &entry, sym)
-                    {
-                        return ResolveOutcome::Internal(reexp);
-                    }
-                    if index.file_declares_symbol(&entry, sym) {
-                        return ResolveOutcome::Internal(entry);
-                    }
-                } else {
-                    return ResolveOutcome::Internal(entry);
-                }
-            }
-            ResolveOutcome::Unresolved(raw.specifier.clone())
+    match resolve_rust_path_core(index, from_file, &segments) {
+        RustPathMatch::Module { file, tail } => {
+            let target = if follow_reexports {
+                follow_reexport_chain(index, &file, tail)
+            } else {
+                file
+            };
+            ResolveOutcome::Internal(target)
         }
-        "self" => {
-            let mod_dir = current_module_dir(from_file);
-            if let Some((found, tail)) =
-                resolve_module_segments_with_tail(index, &mod_dir, &segments[1..])
-            {
-                let target = if follow_reexports {
-                    follow_reexport_chain(index, &found, tail)
-                } else {
-                    found
-                };
-                return ResolveOutcome::Internal(target);
-            }
-            ResolveOutcome::Unresolved(raw.specifier.clone())
-        }
-        "super" => {
-            let mut ups = 0usize;
-            while ups < segments.len() && segments[ups] == "super" {
-                ups += 1;
-            }
-            let mut base = current_module_dir(from_file);
-            for _ in 0..ups {
-                base = parent_dir(&base);
-            }
-            if let Some((found, tail)) =
-                resolve_module_segments_with_tail(index, &base, &segments[ups..])
-            {
-                let target = if follow_reexports {
-                    follow_reexport_chain(index, &found, tail)
-                } else {
-                    found
-                };
-                return ResolveOutcome::Internal(target);
-            }
-            // Parent module file itself (e.g. `use super::SharedType;`).
-            for candidate in [
-                format!("{base}.rs"),
-                join_posix(&base, "mod.rs"),
-                join_posix(&base, "lib.rs"),
-                join_posix(&base, "main.rs"),
-            ] {
-                if index.known_files.contains(&candidate) {
-                    if let Some(sym) = segments.get(ups)
-                        && follow_reexports
-                        && let Some(reexp) = resolve_reexport_symbol(index, &candidate, sym)
-                    {
-                        return ResolveOutcome::Internal(reexp);
-                    }
-                    return ResolveOutcome::Internal(candidate);
-                }
-            }
-            ResolveOutcome::Unresolved(raw.specifier.clone())
-        }
-        first => {
-            if let Some(krate) = index.rust_crates.get(first) {
-                if let Some((found, tail)) =
-                    resolve_module_segments_with_tail(index, &krate.src_dir, &segments[1..])
+        // Only resolve to crate entry (`lib.rs`/`main.rs`) if the referenced symbol is actually
+        // declared or re-exported there — never as a blind fallback that creates false cycles.
+        RustPathMatch::CrateEntry { entry, tail } => {
+            if let Some(&sym) = tail.first() {
+                if follow_reexports && let Some(reexp) = resolve_reexport_symbol(index, &entry, sym)
                 {
-                    let target = if follow_reexports {
-                        follow_reexport_chain(index, &found, tail)
-                    } else {
-                        found
-                    };
-                    return ResolveOutcome::Internal(target);
+                    return ResolveOutcome::Internal(reexp);
                 }
-                if let Some(entry) = krate.lib_entry.clone().or_else(|| krate.bin_entry.clone()) {
-                    if let Some(sym) = segments.get(1)
-                        && follow_reexports
-                        && let Some(reexp) = resolve_reexport_symbol(index, &entry, sym)
-                    {
-                        return ResolveOutcome::Internal(reexp);
-                    }
+                if index.file_declares_symbol(&entry, sym) {
                     return ResolveOutcome::Internal(entry);
                 }
+                ResolveOutcome::Unresolved(raw.specifier.clone())
+            } else {
+                ResolveOutcome::Internal(entry)
             }
-            // Local child module path without `self::`/`crate::` prefix (common in `main.rs` / `lib.rs`,
-            // e.g. `controllers::setup::openapi()` or `telemetry::init(...)`).
-            let mod_dir = current_module_dir(from_file);
-            if let Some((found, tail)) =
-                resolve_module_segments_with_tail(index, &mod_dir, &segments)
-            {
-                let target = if follow_reexports {
-                    follow_reexport_chain(index, &found, tail)
-                } else {
-                    found
-                };
-                return ResolveOutcome::Internal(target);
-            }
-            ResolveOutcome::External(first.to_string())
         }
+        RustPathMatch::DirectFile { file, tail } => {
+            if let Some(&sym) = tail.first()
+                && follow_reexports
+                && let Some(reexp) = resolve_reexport_symbol(index, &file, sym)
+            {
+                return ResolveOutcome::Internal(reexp);
+            }
+            ResolveOutcome::Internal(file)
+        }
+        RustPathMatch::SelfFile { .. } | RustPathMatch::UnresolvedLocal => {
+            ResolveOutcome::Unresolved(raw.specifier.clone())
+        }
+        RustPathMatch::External(first) => ResolveOutcome::External(first.to_string()),
     }
 }
 

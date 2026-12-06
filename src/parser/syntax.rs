@@ -8,7 +8,7 @@ pub trait LanguageParser {
     fn parse(&self, rel_path: &str, source: &str, include_tests: bool) -> Result<ParsedFile>;
 }
 
-pub(super) fn parse_tree(
+pub(crate) fn parse_tree(
     language: &Language,
     label: &'static str,
     source: &str,

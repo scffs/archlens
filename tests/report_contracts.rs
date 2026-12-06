@@ -17,7 +17,7 @@ fn empty_report(root: &Path) -> AnalysisReport {
 fn report_exports_preserve_data_and_create_parent_directories() {
     let temp = TempDir::new().expect("tempdir");
     let mut report = empty_report(temp.path());
-    report.project_name = "project __ARCHLENS_MODEL_JS__".into();
+    report.project_name = "project __ARCHLENS_SCRIPT_JS__ <!--<script></script>".into();
 
     let json_path = temp.path().join("json/nested/report.json");
     write_json_report(&report, &json_path).expect("write JSON");
@@ -27,9 +27,25 @@ fn report_exports_preserve_data_and_create_parent_directories() {
     let html_path = temp.path().join("html/nested/report.html");
     write_html_report(&report, &html_path).expect("write HTML");
     let html = fs::read_to_string(html_path).expect("read HTML");
+    for placeholder in ["__ARCHLENS_STYLE_CSS__", "__ARCHLENS_REPORT_JSON__"] {
+        assert!(
+            !html.contains(placeholder),
+            "unsubstituted template placeholder {placeholder}"
+        );
+    }
     let data_start = r#"<script id="archlens-data" type="application/json">"#;
     let (_, after_start) = html.split_once(data_start).expect("HTML report data tag");
-    let (payload, _) = after_start.split_once("</script>").expect("data tag end");
+    let (payload, after_data) = after_start.split_once("</script>").expect("data tag end");
+    assert!(
+        !after_data.contains("__ARCHLENS_SCRIPT_JS__"),
+        "unsubstituted __ARCHLENS_SCRIPT_JS__ placeholder outside JSON payload"
+    );
+    assert!(
+        payload.contains(r"\u003c!--\u003cscript>\u003c/script>"),
+        "expected HTML-unsafe `<` sequences to be escaped in embedded JSON: {payload}"
+    );
+    assert!(!payload.contains("<!--"));
+    assert!(!payload.contains("<script"));
     let embedded: AnalysisReport = serde_json::from_str(payload).expect("valid embedded JSON");
     assert_eq!(embedded.project_name, roundtrip.project_name);
 }

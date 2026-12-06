@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::domain::model::Language;
-use crate::error::{ArchLensError, Result};
-use crate::parser::{node_text, unquote};
+use crate::error::Result;
+use crate::language::Language;
+use crate::parser::js_ts::{extract_vue_script_blocks, ts_language_for_path};
+use crate::parser::rust::{collect_path_segments, is_cfg_test_attr, is_rust_path_candidate};
+use crate::parser::{node_text, parse_tree, unquote};
 
 #[derive(Debug, Clone)]
 pub(super) struct ReExportItem {
@@ -48,7 +50,7 @@ pub(super) fn extract_file(
 ) -> Result<FileExtraction> {
     match language {
         Language::Rust => extract_rust(rel_path, source),
-        Language::TypeScript => extract_js_ts(rel_path, source, &ts_language(rel_path), 0),
+        Language::TypeScript => extract_js_ts(rel_path, source, &ts_language_for_path(rel_path), 0),
         Language::JavaScript => extract_js_ts(
             rel_path,
             source,
@@ -60,36 +62,9 @@ pub(super) fn extract_file(
     }
 }
 
-fn ts_language(rel_path: &str) -> tree_sitter::Language {
-    let is_tsx = std::path::Path::new(rel_path)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("mts"));
-    if is_tsx {
-        tree_sitter_typescript::LANGUAGE_TSX.into()
-    } else {
-        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-    }
-}
-
-fn parse_with_language(
-    lang: &tree_sitter::Language,
-    name: &'static str,
-    source: &str,
-) -> Result<Option<tree_sitter::Tree>> {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(lang)
-        .map_err(|err| ArchLensError::ParserInit {
-            language: name,
-            message: err.to_string(),
-        })?;
-    Ok(parser.parse(source, None))
-}
-
 fn extract_rust(rel_path: &str, source: &str) -> Result<FileExtraction> {
     let mut out = FileExtraction::default();
-    let Some(tree) = parse_with_language(&tree_sitter_rust::LANGUAGE.into(), "rust", source)?
-    else {
+    let Some(tree) = parse_tree(&tree_sitter_rust::LANGUAGE.into(), "rust", source)? else {
         return Ok(out);
     };
 
@@ -114,10 +89,9 @@ fn walk_rust_items(
     out: &mut FileExtraction,
 ) {
     let mut cursor = container.walk();
-    let children: Vec<Node<'_>> = container.children(&mut cursor).collect();
     let mut pending_cfg_test = false;
 
-    for child in children {
+    for child in container.children(&mut cursor) {
         let kind = child.kind();
         if kind == "attribute_item" {
             if is_cfg_test_attr(child, source) {
@@ -176,9 +150,12 @@ fn collect_rust_body(
         }
         "scoped_identifier" | "scoped_type_identifier" => {
             let mut segs = Vec::new();
-            collect_rust_path_segments(node, source, &mut segs);
+            collect_path_segments(node, source, &mut segs);
+            // Record bare identifiers for local usage tracking.
+            for seg in &segs {
+                record_local_ident(out, mod_stack, seg);
+            }
             if segs.len() >= 2 {
-                out.scoped_paths.push(segs.clone());
                 if let Some(first) = segs.first().map(String::as_str)
                     && is_rust_path_candidate(first)
                 {
@@ -189,23 +166,14 @@ fn collect_rust_body(
                         in_mod_path: mod_stack.clone(),
                     });
                 }
-            }
-            // Also record bare identifiers for local usage tracking.
-            for seg in &segs {
-                out.local_identifiers
-                    .entry(mod_stack.clone())
-                    .or_default()
-                    .insert(seg.clone());
+                out.scoped_paths.push(segs);
             }
             return;
         }
         "identifier" | "type_identifier" => {
             let text = node_text(node, source).trim();
             if !text.is_empty() {
-                out.local_identifiers
-                    .entry(mod_stack.clone())
-                    .or_default()
-                    .insert(text.to_string());
+                record_local_ident(out, mod_stack, text);
             }
             return;
         }
@@ -243,7 +211,6 @@ fn collect_rust_token_tree_paths(
                 j += 2;
             }
             if segs.len() >= 2 {
-                out.scoped_paths.push(segs.clone());
                 if let Some(first) = segs.first().map(String::as_str)
                     && is_rust_path_candidate(first)
                 {
@@ -254,6 +221,7 @@ fn collect_rust_token_tree_paths(
                         in_mod_path: mod_stack.to_vec(),
                     });
                 }
+                out.scoped_paths.push(segs);
             }
             i = j;
         } else {
@@ -353,7 +321,7 @@ fn expand_rust_use_tree(
         }
         "scoped_identifier" => {
             let mut path = prefix.to_vec();
-            collect_rust_path_segments(node, source, &mut path);
+            collect_path_segments(node, source, &mut path);
             let exported_name = path.last().cloned();
             out.push(ExpandedRustUse {
                 specifier: path.join("::"),
@@ -380,7 +348,7 @@ fn expand_rust_use_tree(
             let mut path = prefix.to_vec();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                collect_rust_path_segments(child, source, &mut path);
+                collect_path_segments(child, source, &mut path);
             }
             if !path.is_empty() {
                 path.push("*".to_string());
@@ -395,7 +363,7 @@ fn expand_rust_use_tree(
         "scoped_use_list" => {
             let mut new_prefix = prefix.to_vec();
             if let Some(path_node) = node.child_by_field_name("path") {
-                collect_rust_path_segments(path_node, source, &mut new_prefix);
+                collect_path_segments(path_node, source, &mut new_prefix);
             }
             if let Some(list_node) = node.child_by_field_name("list") {
                 expand_rust_use_tree(list_node, source, &new_prefix, out);
@@ -411,76 +379,47 @@ fn expand_rust_use_tree(
     }
 }
 
-fn collect_rust_path_segments(node: Node<'_>, source: &str, out: &mut Vec<String>) {
-    match node.kind() {
-        "identifier" | "crate" | "super" | "self" | "type_identifier" => {
-            let seg = node_text(node, source).trim();
-            if !seg.is_empty() {
-                out.push(seg.to_string());
-            }
+fn record_local_ident(out: &mut FileExtraction, mod_stack: &[String], ident: &str) {
+    if let Some(set) = out.local_identifiers.get_mut(mod_stack) {
+        if !set.contains(ident) {
+            set.insert(ident.to_string());
         }
-        "scoped_identifier" | "scoped_type_identifier" => {
-            if let Some(path_node) = node.child_by_field_name("path") {
-                collect_rust_path_segments(path_node, source, out);
-            }
-            if let Some(name_node) = node.child_by_field_name("name") {
-                collect_rust_path_segments(name_node, source, out);
-            }
-        }
-        _ => {}
+    } else {
+        let mut set = HashSet::new();
+        set.insert(ident.to_string());
+        out.local_identifiers.insert(mod_stack.to_vec(), set);
     }
 }
 
-fn is_rust_path_candidate(first: &str) -> bool {
-    if matches!(first, "crate" | "super" | "self") {
-        return true;
+fn record_member_access(out: &mut FileExtraction, obj: &str, prop: &str) {
+    if obj.is_empty() || prop.is_empty() {
+        return;
     }
-    if matches!(first, "std" | "core" | "alloc" | "Self") {
-        return false;
+    if let Some(props) = out.member_accesses.get_mut(obj) {
+        if !props.contains(prop) {
+            props.insert(prop.to_string());
+        }
+    } else {
+        let mut props = HashSet::new();
+        props.insert(prop.to_string());
+        out.member_accesses.insert(obj.to_string(), props);
     }
-    first
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-}
-
-fn is_cfg_test_attr(node: Node<'_>, source: &str) -> bool {
-    let text = node_text(node, source);
-    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains("cfg(test)")
 }
 
 fn extract_vue(rel_path: &str, source: &str) -> Result<FileExtraction> {
     let mut combined = FileExtraction::default();
-    let mut offset = 0usize;
-    while let Some(open_rel) = source[offset..].find("<script") {
-        let tag_start = offset + open_rel;
-        let Some(gt_rel) = source[tag_start..].find('>') else {
-            break;
+    for block in extract_vue_script_blocks(source) {
+        let lang = match block.lang {
+            "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            _ => tree_sitter_javascript::LANGUAGE.into(),
         };
-        let header = &source[tag_start..tag_start + gt_rel];
-        let content_start = tag_start + gt_rel + 1;
-        let Some(close_rel) = source[content_start..].find("</script>") else {
-            break;
-        };
-        let content_end = content_start + close_rel;
-        let script = &source[content_start..content_end];
-        let line_offset = source[..content_start]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count();
-        let lang = if header.contains("ts") {
-            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-        } else {
-            tree_sitter_javascript::LANGUAGE.into()
-        };
-        let part = extract_js_ts(rel_path, script, &lang, line_offset)?;
+        let part = extract_js_ts(rel_path, &block.content, &lang, block.start_line_offset)?;
         combined.reexports.extend(part.reexports);
         combined.js_imports.extend(part.js_imports);
         for (k, v) in part.member_accesses {
             combined.member_accesses.entry(k).or_default().extend(v);
         }
-        offset = content_end + "</script>".len();
     }
     Ok(combined)
 }
@@ -492,7 +431,7 @@ fn extract_js_ts(
     line_offset: usize,
 ) -> Result<FileExtraction> {
     let mut out = FileExtraction::default();
-    let Some(tree) = parse_with_language(lang, "js_ts", source)? else {
+    let Some(tree) = parse_tree(lang, "js_ts", source)? else {
         return Ok(out);
     };
 
@@ -529,8 +468,8 @@ fn walk_js_node(
                 if !specifier.is_empty() {
                     collect_js_reexport(node, rel_path, &specifier, source, line_offset, out);
                 }
+                return;
             }
-            return;
         }
         "member_expression" => {
             if let (Some(obj), Some(prop)) = (
@@ -538,14 +477,37 @@ fn walk_js_node(
                 node.child_by_field_name("property"),
             ) && obj.kind() == "identifier"
             {
-                let obj_name = node_text(obj, source).trim();
-                let prop_name = node_text(prop, source).trim();
-                if !obj_name.is_empty() && !prop_name.is_empty() {
-                    out.member_accesses
-                        .entry(obj_name.to_string())
-                        .or_default()
-                        .insert(prop_name.to_string());
-                }
+                record_member_access(
+                    out,
+                    node_text(obj, source).trim(),
+                    node_text(prop, source).trim(),
+                );
+            }
+        }
+        "nested_type_identifier" => {
+            if let (Some(module), Some(name)) = (
+                node.child_by_field_name("module")
+                    .or_else(|| node.named_child(0)),
+                node.child_by_field_name("name")
+                    .or_else(|| node.named_child(1)),
+            ) && module.kind() == "identifier"
+            {
+                record_member_access(
+                    out,
+                    node_text(module, source).trim(),
+                    node_text(name, source).trim(),
+                );
+            }
+        }
+        "nested_identifier" | "qualified_type" => {
+            if let (Some(obj), Some(prop)) = (node.named_child(0), node.named_child(1))
+                && obj.kind() == "identifier"
+            {
+                record_member_access(
+                    out,
+                    node_text(obj, source).trim(),
+                    node_text(prop, source).trim(),
+                );
             }
         }
         _ => {}

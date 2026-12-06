@@ -1,5 +1,10 @@
 //! Workspace-wide detection of unused named re-exports (`pub use` in Rust,
-//! `export { ... } from` / `export * as ... from` in JS/TS).
+//! `export { ... } from` / `export * as ... from` in JS/TS and Vue SFC `<script>` blocks).
+//!
+//! Only named re-exports are checked; wildcard re-exports are not flagged, and wildcard
+//! imports/re-exports mark target re-exports as used. Test files and `#[cfg(test)]` modules are
+//! always scanned as callers, while files matching `entry_points` or `ignore` are skipped from
+//! reporting yet still scanned for usages. Python and Go files are currently skipped.
 
 mod extract;
 
@@ -8,14 +13,18 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AnalysisConfig;
-use crate::domain::model::Language;
+use crate::domain::model::{ImportKind, RawImport};
 use crate::error::{ArchLensError, Result};
+use crate::language::Language;
 use crate::parser;
 use crate::paths::build_glob_set;
-use crate::resolver::{ProjectIndex, ResolveOutcome, js_ts, rust};
+use crate::resolver::{BuiltinResolvers, ImportResolver, ProjectIndex, ResolveOutcome, rust};
 use crate::scanner;
 
 use self::extract::{FileExtraction, ReExportItem, extract_file};
+
+type UsedSymbolsMap = HashMap<String, HashMap<Vec<String>, HashSet<String>>>;
+type WildcardUsedMap = HashMap<String, HashSet<Vec<String>>>;
 
 /// A named re-export that is not referenced by any file (including tests) in the workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,7 +35,8 @@ pub struct UnusedReexport {
     pub line: usize,
     /// Exported symbol name (or alias when renamed with `as`).
     pub symbol: String,
-    /// Original module/symbol specifier in the re-export statement.
+    /// Original specifier in the re-export statement (expanded `use`-tree path in Rust,
+    /// or module specifier string in JS/TS/Vue).
     pub specifier: String,
     /// Enclosing inline module path within `file` (Rust `mod foo { pub use ... }`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -36,13 +46,23 @@ pub struct UnusedReexport {
 /// Summary report of an unused re-exports scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnusedReexportsReport {
+    /// Canonicalized workspace root path that was scanned.
     pub root: String,
+    /// Total number of source files scanned across the workspace.
     pub files_scanned: usize,
+    /// Number of named re-export items checked (excluding `entry_points` and `ignore` files).
     pub reexports_checked: usize,
+    /// Unused named re-exports sorted deterministically by `(file, line, symbol)`.
     pub unused: Vec<UnusedReexport>,
 }
 
-/// Scan the workspace (always including tests) and report named re-exports with no references.
+/// Scan the workspace and report named re-exports with no internal references.
+///
+/// Analyzes Rust, TypeScript, JavaScript, and Vue SFC `<script>` blocks (Python and Go are
+/// currently skipped). Always sets `include_tests = true` internally so test callers count as
+/// usages, while files matching `config.unused_reexports.entry_points` or `ignore` are omitted
+/// from reporting but still scanned as callers (unlike `config.exclude`, which skips scanning).
+/// Results in `unused` are sorted deterministically by `(file, line, symbol)`.
 pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsReport> {
     let canonical_root = config
         .root
@@ -66,9 +86,7 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
                 path: file.abs_path.clone(),
                 source,
             })?;
-        let mut parsed = parser::parse_source(&file.rel_path, &source, file.language, true)?;
-        parsed.path.clone_from(&file.rel_path);
-        parsed.language = file.language;
+        let parsed = parser::parse_source(&file.rel_path, &source, file.language, true)?;
         parsed_files.push(parsed);
 
         let extracted = extract_file(&file.rel_path, &source, file.language)?;
@@ -76,11 +94,12 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
     }
 
     let index = ProjectIndex::build(&config.root, &parsed_files);
+    let resolvers = BuiltinResolvers::new(&config.root);
 
-    let mut used_symbols: HashSet<(String, Vec<String>, String)> = HashSet::new();
-    let mut wildcard_used: HashSet<(String, Vec<String>)> = HashSet::new();
+    let mut used_symbols: UsedSymbolsMap = HashMap::new();
+    let mut wildcard_used: WildcardUsedMap = HashMap::new();
 
-    for (caller_path, lang, extraction) in &extractions {
+    for (parsed_file, (caller_path, lang, extraction)) in parsed_files.iter().zip(&extractions) {
         match lang {
             Language::Rust => {
                 collect_rust_usages(
@@ -92,8 +111,10 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
                 );
             }
             Language::TypeScript | Language::JavaScript | Language::Vue => {
+                let resolver = resolvers.for_file(parsed_file);
                 collect_js_ts_usages(
                     &index,
+                    resolver,
                     caller_path,
                     extraction,
                     &mut used_symbols,
@@ -141,12 +162,49 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
     })
 }
 
+fn mark_symbol_used(
+    used_symbols: &mut UsedSymbolsMap,
+    file: &str,
+    mod_path: &[String],
+    symbol: &str,
+) {
+    if let Some(mods) = used_symbols.get_mut(file) {
+        if let Some(syms) = mods.get_mut(mod_path) {
+            if !syms.contains(symbol) {
+                syms.insert(symbol.to_string());
+            }
+        } else {
+            let mut syms = HashSet::new();
+            syms.insert(symbol.to_string());
+            mods.insert(mod_path.to_vec(), syms);
+        }
+    } else {
+        let mut syms = HashSet::new();
+        syms.insert(symbol.to_string());
+        let mut mods = HashMap::new();
+        mods.insert(mod_path.to_vec(), syms);
+        used_symbols.insert(file.to_string(), mods);
+    }
+}
+
+fn mark_wildcard_used(wildcard_used: &mut WildcardUsedMap, file: &str, mod_path: &[String]) {
+    if let Some(mods) = wildcard_used.get_mut(file) {
+        if !mods.contains(mod_path) {
+            mods.insert(mod_path.to_vec());
+        }
+    } else {
+        let mut mods = HashSet::new();
+        mods.insert(mod_path.to_vec());
+        wildcard_used.insert(file.to_string(), mods);
+    }
+}
+
 fn collect_rust_usages(
     index: &ProjectIndex,
     caller_path: &str,
     extraction: &FileExtraction,
-    used_symbols: &mut HashSet<(String, Vec<String>, String)>,
-    wildcard_used: &mut HashSet<(String, Vec<String>)>,
+    used_symbols: &mut UsedSymbolsMap,
+    wildcard_used: &mut WildcardUsedMap,
 ) {
     let mut local_module_bindings: HashMap<String, (String, Vec<String>)> = HashMap::new();
 
@@ -163,16 +221,16 @@ fn collect_rust_usages(
             }
             // Cross-inline-module reference within the same file (e.g. `use super::foo::Bar;`).
             for i in 0..tail_owned.len() {
-                let mod_prefix = tail_owned[..i].to_vec();
-                if mod_prefix != r.in_mod_path {
-                    used_symbols.insert((target_file.clone(), mod_prefix, tail_owned[i].clone()));
+                let mod_prefix = &tail_owned[..i];
+                if mod_prefix != r.in_mod_path.as_slice() {
+                    mark_symbol_used(used_symbols, &target_file, mod_prefix, &tail_owned[i]);
                 }
             }
             continue;
         }
 
         if is_wildcard {
-            wildcard_used.insert((target_file, tail_owned));
+            mark_wildcard_used(wildcard_used, &target_file, &tail_owned);
             continue;
         }
 
@@ -182,11 +240,7 @@ fn collect_rust_usages(
         }
 
         for i in 0..tail_owned.len() {
-            used_symbols.insert((
-                target_file.clone(),
-                tail_owned[..i].to_vec(),
-                tail_owned[i].clone(),
-            ));
+            mark_symbol_used(used_symbols, &target_file, &tail_owned[..i], &tail_owned[i]);
         }
     }
 
@@ -201,21 +255,27 @@ fn collect_rust_usages(
         for i in 1..segs.len() {
             let mut mod_prefix = base_mod.clone();
             mod_prefix.extend_from_slice(&segs[1..i]);
-            used_symbols.insert((target_file.clone(), mod_prefix, segs[i].clone()));
+            mark_symbol_used(used_symbols, target_file, &mod_prefix, &segs[i]);
         }
     }
 }
 
 fn collect_js_ts_usages(
     index: &ProjectIndex,
+    resolver: &dyn ImportResolver,
     caller_path: &str,
     extraction: &FileExtraction,
-    used_symbols: &mut HashSet<(String, Vec<String>, String)>,
-    wildcard_used: &mut HashSet<(String, Vec<String>)>,
+    used_symbols: &mut UsedSymbolsMap,
+    wildcard_used: &mut WildcardUsedMap,
 ) {
     for imp in &extraction.js_imports {
-        let ResolveOutcome::Internal(target_file) =
-            js_ts::resolve_js_ts_import(index, caller_path, &imp.specifier)
+        let raw = RawImport {
+            specifier: imp.specifier.clone(),
+            kind: ImportKind::Import,
+            line: 0,
+            symbols: Vec::new(),
+        };
+        let ResolveOutcome::Internal(target_file) = resolver.resolve(index, caller_path, &raw)
         else {
             continue;
         };
@@ -224,12 +284,12 @@ fn collect_js_ts_usages(
         }
 
         if imp.is_wildcard {
-            wildcard_used.insert((target_file, Vec::new()));
+            mark_wildcard_used(wildcard_used, &target_file, &[]);
             continue;
         }
 
         for name in &imp.imported_names {
-            used_symbols.insert((target_file.clone(), Vec::new(), name.clone()));
+            mark_symbol_used(used_symbols, &target_file, &[], name);
         }
 
         if let Some(ns) = &imp.namespace_binding {
@@ -237,10 +297,10 @@ fn collect_js_ts_usages(
                 && !props.is_empty()
             {
                 for prop in props {
-                    used_symbols.insert((target_file.clone(), Vec::new(), prop.clone()));
+                    mark_symbol_used(used_symbols, &target_file, &[], prop);
                 }
             } else {
-                wildcard_used.insert((target_file, Vec::new()));
+                mark_wildcard_used(wildcard_used, &target_file, &[]);
             }
         }
     }
@@ -249,18 +309,21 @@ fn collect_js_ts_usages(
 fn is_reexport_used(
     item: &ReExportItem,
     extraction: &FileExtraction,
-    used_symbols: &HashSet<(String, Vec<String>, String)>,
-    wildcard_used: &HashSet<(String, Vec<String>)>,
+    used_symbols: &UsedSymbolsMap,
+    wildcard_used: &WildcardUsedMap,
 ) -> bool {
-    if used_symbols.contains(&(
-        item.file.clone(),
-        item.module_path.clone(),
-        item.symbol.clone(),
-    )) {
+    if used_symbols
+        .get(item.file.as_str())
+        .and_then(|mods| mods.get(item.module_path.as_slice()))
+        .is_some_and(|syms| syms.contains(item.symbol.as_str()))
+    {
         return true;
     }
 
-    if wildcard_used.contains(&(item.file.clone(), item.module_path.clone())) {
+    if wildcard_used
+        .get(item.file.as_str())
+        .is_some_and(|mods| mods.contains(item.module_path.as_slice()))
+    {
         return true;
     }
 
@@ -273,43 +336,4 @@ fn is_reexport_used(
     }
 
     false
-}
-
-/// Render a human-readable terminal report of unused re-exports.
-pub fn render_unused_reexports_terminal(report: &UnusedReexportsReport) -> String {
-    use std::fmt::Write;
-
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Unused Re-exports ({} scanned files, {} re-exports checked)",
-        report.files_scanned, report.reexports_checked
-    );
-
-    if report.unused.is_empty() {
-        let _ = writeln!(out, "  PASS: no unused re-exports found.");
-        return out;
-    }
-
-    for item in &report.unused {
-        if item.module_path.is_empty() {
-            let _ = writeln!(
-                out,
-                "  {}:{}  {}  (from {})",
-                item.file, item.line, item.symbol, item.specifier
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "  {}:{}  {}::{}  (from {})",
-                item.file,
-                item.line,
-                item.module_path.join("::"),
-                item.symbol,
-                item.specifier
-            );
-        }
-    }
-    let _ = writeln!(out, "\nFound {} unused re-export(s).", report.unused.len());
-    out
 }
