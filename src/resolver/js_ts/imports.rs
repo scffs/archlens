@@ -60,14 +60,25 @@ pub fn resolve_js_ts_import_with_aliases(
         if !path_is_under(from_file, &tsconfig.dir) {
             continue;
         }
-        for (pattern, replacements) in &tsconfig.paths {
-            if let Some(matched_wildcard) = match_tsconfig_pattern(pattern, clean) {
-                configured_alias = true;
-                for repl in replacements {
-                    let candidate = repl.replace('*', matched_wildcard);
-                    if let Some(found) = try_resolve_file_candidate(index, &candidate) {
-                        return ResolveOutcome::Internal(found);
-                    }
+        let mut matched_paths: Vec<(&str, &[String], &str)> = tsconfig
+            .paths
+            .iter()
+            .filter_map(|(pattern, replacements)| {
+                match_tsconfig_pattern(pattern, clean).map(|matched_wildcard| {
+                    (pattern.as_str(), replacements.as_slice(), matched_wildcard)
+                })
+            })
+            .collect();
+        matched_paths.sort_by(|(pat_a, _, _), (pat_b, _, _)| {
+            tsconfig_pattern_specificity(pat_b).cmp(&tsconfig_pattern_specificity(pat_a))
+        });
+
+        for (_, replacements, matched_wildcard) in matched_paths {
+            configured_alias = true;
+            for repl in replacements {
+                let candidate = repl.replace('*', matched_wildcard);
+                if let Some(found) = try_resolve_file_candidate(index, &candidate) {
+                    return ResolveOutcome::Internal(found);
                 }
             }
         }
@@ -170,6 +181,14 @@ fn try_resolve_file_candidate(index: &ProjectIndex, candidate: &str) -> Option<S
     }
 
     None
+}
+
+fn tsconfig_pattern_specificity(pattern: &str) -> (u8, usize, usize) {
+    if let Some((prefix, suffix)) = pattern.split_once('*') {
+        (0, prefix.len(), suffix.len())
+    } else {
+        (1, pattern.len(), 0)
+    }
 }
 
 fn match_tsconfig_pattern<'a>(pattern: &str, specifier: &'a str) -> Option<&'a str> {

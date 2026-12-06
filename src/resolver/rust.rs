@@ -1,9 +1,225 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use tree_sitter::{Node, Parser};
+
 use crate::domain::model::{ImportKind, RawImport};
 use crate::paths::{join_posix, parent_dir, path_is_under};
 use crate::resolver::index::{PackageManifest, ProjectIndex, ResolveOutcome, RustCrateInfo};
+
+#[derive(Debug)]
+pub(crate) struct AliasedReExport {
+    pub(crate) specifier: String,
+    pub(crate) alias: String,
+    pub(crate) line: usize,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RustResolutionSymbols {
+    pub(crate) extra_decls: Vec<String>,
+    pub(crate) aliased_reexports: Vec<AliasedReExport>,
+}
+
+/// Extract additional top-level symbol names needed for import/re-export resolution
+/// (concrete `type` aliases, `const`, `static`, `macro_rules!`) and aliased `pub use ... as Alias`
+/// entries without altering `ParsedFile::declarations` or `ParsedFile::raw_imports`.
+pub(crate) fn extract_rust_resolution_symbols(source: &str) -> RustResolutionSymbols {
+    let mut out = RustResolutionSymbols::default();
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return out;
+    }
+    if let Some(tree) = parser.parse(source, None) {
+        walk_resolution_symbols(tree.root_node(), source, &mut out);
+    }
+    out
+}
+
+fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    source.get(node.byte_range()).unwrap_or("")
+}
+
+fn walk_resolution_symbols(container: Node<'_>, source: &str, out: &mut RustResolutionSymbols) {
+    let mut cursor = container.walk();
+    let mut pending_cfg_test = false;
+
+    for child in container.children(&mut cursor) {
+        let kind = child.kind();
+
+        if kind == "attribute_item" {
+            if is_cfg_test_attr(child, source) {
+                pending_cfg_test = true;
+            }
+            continue;
+        }
+
+        if matches!(
+            kind,
+            "line_comment" | "block_comment" | "inner_attribute_item"
+        ) {
+            continue;
+        }
+
+        let skip_test_item = pending_cfg_test;
+        pending_cfg_test = false;
+        if skip_test_item {
+            continue;
+        }
+
+        match kind {
+            "type_item" | "const_item" | "static_item" | "macro_definition" => {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    let name = node_text(name_node, source).trim();
+                    if !name.is_empty() {
+                        out.extra_decls.push(name.to_string());
+                    }
+                }
+            }
+            "use_declaration" => {
+                let mut uc = child.walk();
+                let is_pub = child
+                    .children(&mut uc)
+                    .any(|c| c.kind() == "visibility_modifier");
+                if is_pub && let Some(arg) = child.child_by_field_name("argument") {
+                    let line = child.start_position().row + 1;
+                    let mut expanded = Vec::new();
+                    expand_use_tree_with_aliases(arg, source, &[], &mut expanded);
+                    for (specifier, alias) in expanded {
+                        if !specifier.is_empty()
+                            && let Some(alias) = alias
+                        {
+                            out.aliased_reexports.push(AliasedReExport {
+                                specifier,
+                                alias,
+                                line,
+                            });
+                        }
+                    }
+                }
+            }
+            "mod_item" => {
+                if let Some(body) = child.child_by_field_name("body") {
+                    let mod_name = child
+                        .child_by_field_name("name")
+                        .map_or("", |n| node_text(n, source));
+                    if !matches!(mod_name, "tests" | "test") {
+                        walk_resolution_symbols(body, source, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn expand_use_tree_with_aliases(
+    node: Node<'_>,
+    source: &str,
+    prefix: &[String],
+    out: &mut Vec<(String, Option<String>)>,
+) {
+    match node.kind() {
+        "identifier" | "crate" | "super" | "self" => {
+            let seg = node_text(node, source).trim().to_string();
+            let mut path = prefix.to_vec();
+            if seg != "self" {
+                path.push(seg);
+            }
+            out.push((path.join("::"), None));
+        }
+        "scoped_identifier" => {
+            let mut path = prefix.to_vec();
+            collect_path_segments(node, source, &mut path);
+            out.push((path.join("::"), None));
+        }
+        "use_as_clause" => {
+            let alias = node
+                .child_by_field_name("alias")
+                .map(|n| node_text(n, source).trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(path_node) = node.child_by_field_name("path") {
+                let before = out.len();
+                expand_use_tree_with_aliases(path_node, source, prefix, out);
+                for (_, item_alias) in &mut out[before..] {
+                    item_alias.clone_from(&alias);
+                }
+            }
+        }
+        "scoped_use_list" => {
+            let mut new_prefix = prefix.to_vec();
+            if let Some(path_node) = node.child_by_field_name("path") {
+                collect_path_segments(path_node, source, &mut new_prefix);
+            }
+            if let Some(list_node) = node.child_by_field_name("list") {
+                expand_use_tree_with_aliases(list_node, source, &new_prefix, out);
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                expand_use_tree_with_aliases(child, source, prefix, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_path_segments(node: Node<'_>, source: &str, out: &mut Vec<String>) {
+    match node.kind() {
+        "identifier" | "crate" | "super" | "self" | "type_identifier" => {
+            let seg = node_text(node, source).trim();
+            if !seg.is_empty() {
+                out.push(seg.to_string());
+            }
+        }
+        "scoped_identifier" | "scoped_type_identifier" => {
+            if let Some(path_node) = node.child_by_field_name("path") {
+                collect_path_segments(path_node, source, out);
+            }
+            if let Some(name_node) = node.child_by_field_name("name") {
+                collect_path_segments(name_node, source, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_cfg_test_attr(node: Node<'_>, source: &str) -> bool {
+    let Some(attr) = node.named_child(0) else {
+        return false;
+    };
+    let Some(name) = attr.named_child(0) else {
+        return false;
+    };
+    let Some(args) = attr.child_by_field_name("arguments") else {
+        return false;
+    };
+    node_text(name, source) == "cfg" && cfg_token_tree_contains_test(args, source)
+}
+
+fn cfg_token_tree_contains_test(tree: Node<'_>, source: &str) -> bool {
+    let mut cursor = tree.walk();
+    let mut children = tree.named_children(&mut cursor).peekable();
+    while let Some(child) = children.next() {
+        if child.kind() == "identifier" {
+            match node_text(child, source) {
+                "test" => return true,
+                "all" | "any" => {
+                    if let Some(sub) = children.next()
+                        && cfg_token_tree_contains_test(sub, source)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
 
 /// Parse a `Cargo.toml` manifest if it defines a `[package]`.
 pub fn load_cargo_manifest<S: std::hash::BuildHasher>(
@@ -286,7 +502,7 @@ fn resolve_rust_import_inner(
             if let Some(&sym) = tail.first() {
                 if follow_reexports && let Some(reexp) = resolve_reexport_symbol(index, &entry, sym)
                 {
-                    return ResolveOutcome::Internal(reexp);
+                    return ResolveOutcome::Internal(follow_reexport_chain(index, &reexp, tail));
                 }
                 if index.file_declares_symbol(&entry, sym) {
                     return ResolveOutcome::Internal(entry);
@@ -301,7 +517,7 @@ fn resolve_rust_import_inner(
                 && follow_reexports
                 && let Some(reexp) = resolve_reexport_symbol(index, &file, sym)
             {
-                return ResolveOutcome::Internal(reexp);
+                return ResolveOutcome::Internal(follow_reexport_chain(index, &reexp, tail));
             }
             ResolveOutcome::Internal(file)
         }

@@ -101,6 +101,21 @@ fn resolve_tsconfig_target(canonical_root: &Path, candidate: &Path) -> Option<Pa
     (canonical.starts_with(canonical_root) && canonical.is_file()).then_some(canonical)
 }
 
+fn with_json_fallback(target: PathBuf) -> PathBuf {
+    if target.is_file() {
+        return target;
+    }
+    let ends_with_json = target
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    if !ends_with_json {
+        let mut with_json = target.as_os_str().to_os_string();
+        with_json.push(".json");
+        return PathBuf::from(with_json);
+    }
+    target
+}
+
 fn load_tsconfig_chain(
     canonical_root: &Path,
     abs_path: &Path,
@@ -123,23 +138,27 @@ fn load_tsconfig_chain(
         .parent()
         .map_or_else(String::new, |p| normalize_rel_path(canonical_root, p));
 
-    // Follow `extends` chain.
-    if let Some(extends_val) = json.get("extends").and_then(Value::as_str)
-        && extends_val.starts_with('.')
-        && let Some(parent) = abs_path.parent()
-    {
-        let mut target = parent.join(extends_val);
-        if !target.is_file() && target.extension().is_none() {
-            target.set_extension("json");
-        }
-        if let Some(canonical_target) = resolve_tsconfig_target(canonical_root, &target) {
-            load_tsconfig_chain(
-                canonical_root,
-                &canonical_target,
-                depth + 1,
-                base_dir,
-                paths,
-            );
+    // Follow `extends` chain (supports both single string and TS 5.0+ array of strings).
+    let extends_entries: Vec<&str> = match json.get("extends") {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    if let Some(parent) = abs_path.parent() {
+        for extends_val in extends_entries {
+            if !extends_val.starts_with('.') {
+                continue;
+            }
+            let target = with_json_fallback(parent.join(extends_val));
+            if let Some(canonical_target) = resolve_tsconfig_target(canonical_root, &target) {
+                load_tsconfig_chain(
+                    canonical_root,
+                    &canonical_target,
+                    depth + 1,
+                    base_dir,
+                    paths,
+                );
+            }
         }
     }
 
@@ -149,12 +168,12 @@ fn load_tsconfig_chain(
     {
         for r in refs {
             if let Some(ref_path) = r.get("path").and_then(Value::as_str) {
-                let mut target = parent.join(ref_path);
-                if target.is_dir() {
-                    target = target.join("tsconfig.json");
-                } else if !target.is_file() && target.extension().is_none() {
-                    target.set_extension("json");
-                }
+                let target = parent.join(ref_path);
+                let target = if target.is_dir() {
+                    target.join("tsconfig.json")
+                } else {
+                    with_json_fallback(target)
+                };
                 if let Some(canonical_target) = resolve_tsconfig_target(canonical_root, &target) {
                     let mut ref_paths = Vec::new();
                     load_tsconfig_chain(

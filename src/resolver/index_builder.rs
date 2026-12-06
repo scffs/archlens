@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use ignore::WalkBuilder;
@@ -7,6 +7,7 @@ use crate::domain::model::{ImportKind, Language, ParsedFile};
 use crate::paths::{join_posix, normalize_rel_path, parent_dir};
 use crate::resolver::dispatch::BuiltinResolvers;
 use crate::resolver::index::{ImportResolver, ProjectIndex, ResolveOutcome};
+use crate::resolver::rust::{AliasedReExport, extract_rust_resolution_symbols};
 use crate::resolver::{go, js_ts, python, rust};
 
 impl ProjectIndex {
@@ -22,6 +23,7 @@ impl ProjectIndex {
         resolver_for: impl Fn(&ParsedFile) -> &'r dyn ImportResolver,
     ) -> Self {
         let mut index = Self::default();
+        let mut rust_aliased_reexports: HashMap<String, Vec<AliasedReExport>> = HashMap::new();
 
         for pf in parsed_files.clone() {
             index.known_files.insert(pf.path.clone());
@@ -32,8 +34,17 @@ impl ProjectIndex {
                 .or_default()
                 .push(pf.path.clone());
 
-            let decl_set: HashSet<String> =
+            let mut decl_set: HashSet<String> =
                 pf.declarations.iter().map(|d| d.name.clone()).collect();
+            if pf.language == Language::Rust
+                && let Ok(source) = std::fs::read_to_string(root.join(&pf.path))
+            {
+                let extra = extract_rust_resolution_symbols(&source);
+                decl_set.extend(extra.extra_decls);
+                if !extra.aliased_reexports.is_empty() {
+                    rust_aliased_reexports.insert(pf.path.clone(), extra.aliased_reexports);
+                }
+            }
             let abs_set: HashSet<String> = pf
                 .declarations
                 .iter()
@@ -49,6 +60,7 @@ impl ProjectIndex {
 
         let mut py_roots = BTreeSet::new();
         py_roots.insert(String::new());
+        let mut tsconfig_entries = Vec::new();
 
         let walker = WalkBuilder::new(root)
             .standard_filters(true)
@@ -97,7 +109,7 @@ impl ProjectIndex {
                 }
                 "tsconfig.json" | "jsconfig.json" | "tsconfig.app.json" => {
                     if let Some(tsconfig) = js_ts::load_tsconfig(root, path, &dir) {
-                        index.tsconfigs.push(tsconfig);
+                        tsconfig_entries.push((tsconfig_name_priority(file_name), tsconfig));
                     }
                 }
                 "pyproject.toml" => {
@@ -140,19 +152,24 @@ impl ProjectIndex {
                 .cmp(&a.dir.len())
                 .then_with(|| a.dir.cmp(&b.dir))
         });
-        index.tsconfigs.sort_by(|a, b| {
+        tsconfig_entries.sort_by(|(prio_a, a), (prio_b, b)| {
             b.dir
                 .len()
                 .cmp(&a.dir.len())
+                .then_with(|| a.dir.cmp(&b.dir))
                 .then_with(|| b.paths.len().cmp(&a.paths.len()))
+                .then_with(|| b.has_base_url.cmp(&a.has_base_url))
+                .then_with(|| prio_a.cmp(prio_b))
+                .then_with(|| a.base_dir.cmp(&b.base_dir))
         });
+        index.tsconfigs = tsconfig_entries.into_iter().map(|(_, cfg)| cfg).collect();
         index
             .go_modules
             .sort_by_key(|m| std::cmp::Reverse(m.module_path.len()));
         index.python_roots = py_roots.into_iter().collect();
 
         // Populate re-export index for Rust (`pub use`) and TS/JS (`export ... from`).
-        index.build_reexport_table(parsed_files, resolver_for);
+        index.build_reexport_table(parsed_files, resolver_for, &rust_aliased_reexports);
 
         index
     }
@@ -161,11 +178,16 @@ impl ProjectIndex {
         &mut self,
         parsed_files: impl Iterator<Item = &'a ParsedFile>,
         resolver_for: impl Fn(&ParsedFile) -> &'r dyn ImportResolver,
+        rust_aliased_reexports: &HashMap<String, Vec<AliasedReExport>>,
     ) {
         let mut direct = Vec::new();
         let mut wildcards = Vec::new();
 
         for pf in parsed_files {
+            let mut remaining_aliases: Vec<&AliasedReExport> = rust_aliased_reexports
+                .get(&pf.path)
+                .map_or_else(Vec::new, |entries| entries.iter().collect());
+
             for raw in &pf.raw_imports {
                 if raw.kind != ImportKind::ReExport {
                     continue;
@@ -175,7 +197,14 @@ impl ProjectIndex {
                     && target != pf.path
                     && self.known_files.contains(&target)
                 {
-                    if raw.specifier.ends_with("::*") || raw.symbols.is_empty() {
+                    if let Some(pos) = remaining_aliases.iter().position(|entry| {
+                        entry.line == raw.line && entry.specifier == raw.specifier
+                    }) {
+                        let aliased = remaining_aliases.remove(pos);
+                        if aliased.alias != "_" {
+                            direct.push(((pf.path.clone(), aliased.alias.clone()), target));
+                        }
+                    } else if raw.specifier.ends_with("::*") || raw.symbols.is_empty() {
                         wildcards.push((pf.path.clone(), target));
                     } else {
                         for sym in &raw.symbols {
@@ -192,5 +221,13 @@ impl ProjectIndex {
         for (src, tgt) in wildcards {
             self.wildcard_reexports.entry(src).or_default().push(tgt);
         }
+    }
+}
+
+fn tsconfig_name_priority(file_name: &str) -> u8 {
+    match file_name {
+        "tsconfig.json" => 0,
+        "tsconfig.app.json" => 1,
+        _ => 2,
     }
 }
