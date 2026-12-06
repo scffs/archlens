@@ -70,6 +70,16 @@ impl Default for GitConfig {
     }
 }
 
+/// Optional configuration for workspace-wide unused re-export detection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnusedReexportsConfig {
+    /// Glob patterns for files whose re-exports are external public API entry points.
+    pub entry_points: Vec<String>,
+    /// Glob patterns for files excluded from unused re-export reporting.
+    pub ignore: Vec<String>,
+}
+
 /// Optional CI quality-gate thresholds evaluated against a chosen architecture view.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThresholdConfig {
@@ -120,6 +130,8 @@ pub struct AnalysisConfig {
     pub git: GitConfig,
     /// Threshold checks for CI gating.
     pub thresholds: ThresholdConfig,
+    /// Configuration for `archlens unused-reexports`.
+    pub unused_reexports: UnusedReexportsConfig,
 }
 
 impl Default for AnalysisConfig {
@@ -158,6 +170,7 @@ impl Default for AnalysisConfig {
             folder_depths: vec![1, 2, 3],
             git: GitConfig::default(),
             thresholds: ThresholdConfig::default(),
+            unused_reexports: UnusedReexportsConfig::default(),
         }
     }
 }

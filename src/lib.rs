@@ -13,6 +13,7 @@ pub mod plugins;
 pub mod report;
 pub mod resolver;
 pub mod scanner;
+pub mod unused_reexports;
 
 mod language;
 mod paths;
@@ -21,7 +22,7 @@ use std::collections::BTreeMap;
 
 pub use config::{
     AnalysisConfig, ArchitectureRule, ComponentRule, GitConfig, LayerRule, RuleKind,
-    ThresholdConfig,
+    ThresholdConfig, UnusedReexportsConfig,
 };
 pub use domain::metrics::{
     AnalysisReport, ArchitectureView, ArchitectureZone, BaselineDiff, CheckViolation,
@@ -34,6 +35,9 @@ pub use domain::model::{
 };
 pub use error::{ArchLensError, Result};
 pub use plugins::{AnalysisPlugins, ViewProvider};
+pub use unused_reexports::{
+    UnusedReexport, UnusedReexportsReport, find_unused_reexports, render_unused_reexports_terminal,
+};
 
 /// Scan, parse, resolve, enrich with Git history, and compute all architecture views & metrics.
 pub fn analyze(config: &AnalysisConfig) -> Result<AnalysisReport> {

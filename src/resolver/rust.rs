@@ -103,6 +103,122 @@ pub fn resolve_rust_import_direct(
     resolve_rust_import_inner(index, from_file, raw, false)
 }
 
+/// Resolve a Rust path specifier directly to its target file plus any remaining path segments
+/// (inline submodules and/or symbol name) and whether the path ended with `::*`.
+///
+/// Unlike [`resolve_rust_import`], this never follows re-export chains so callers can identify
+/// which re-exporting file and inline module a reference passed through.
+pub fn resolve_rust_import_with_tail(
+    index: &ProjectIndex,
+    from_file: &str,
+    specifier: &str,
+) -> Option<(String, Vec<String>, bool)> {
+    let cleaned = specifier.trim_start_matches("::");
+    let is_wildcard = cleaned == "*" || cleaned.ends_with("::*");
+    let segments: Vec<&str> = cleaned
+        .split("::")
+        .filter(|s| !s.is_empty() && *s != "*")
+        .collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let to_owned_tail =
+        |tail: &[&str]| -> Vec<String> { tail.iter().map(|s| (*s).to_string()).collect() };
+
+    match segments[0] {
+        "crate" => {
+            let (src_dir, entry) = integration_test_crate_root(index, from_file).map_or_else(
+                || {
+                    (
+                        crate_src_dir_for(index, from_file),
+                        crate_entry_file_for(index, from_file),
+                    )
+                },
+                |(dir, main_file)| (dir, Some(main_file)),
+            );
+            if let Some((found, tail)) =
+                resolve_module_segments_with_tail(index, &src_dir, &segments[1..])
+            {
+                return Some((found, to_owned_tail(tail), is_wildcard));
+            }
+            let entry = entry?;
+            let tail = to_owned_tail(&segments[1..]);
+            if tail.is_empty() || is_wildcard {
+                return Some((entry, tail, is_wildcard));
+            }
+            let sym = tail[0].as_str();
+            if index.file_declares_symbol(&entry, sym)
+                || resolve_reexport_symbol(index, &entry, sym).is_some()
+                || index.known_files.contains(&entry)
+            {
+                return Some((entry, tail, is_wildcard));
+            }
+            None
+        }
+        "self" => {
+            let mod_dir = current_module_dir(from_file);
+            if let Some((found, tail)) =
+                resolve_module_segments_with_tail(index, &mod_dir, &segments[1..])
+            {
+                return Some((found, to_owned_tail(tail), is_wildcard));
+            }
+            if index.known_files.contains(from_file) {
+                return Some((
+                    from_file.to_string(),
+                    to_owned_tail(&segments[1..]),
+                    is_wildcard,
+                ));
+            }
+            None
+        }
+        "super" => {
+            let mut ups = 0usize;
+            while ups < segments.len() && segments[ups] == "super" {
+                ups += 1;
+            }
+            let mut base = current_module_dir(from_file);
+            for _ in 0..ups {
+                base = parent_dir(&base);
+            }
+            if let Some((found, tail)) =
+                resolve_module_segments_with_tail(index, &base, &segments[ups..])
+            {
+                return Some((found, to_owned_tail(tail), is_wildcard));
+            }
+            for candidate in [
+                format!("{base}.rs"),
+                join_posix(&base, "mod.rs"),
+                join_posix(&base, "lib.rs"),
+                join_posix(&base, "main.rs"),
+            ] {
+                if index.known_files.contains(&candidate) {
+                    return Some((candidate, to_owned_tail(&segments[ups..]), is_wildcard));
+                }
+            }
+            None
+        }
+        first => {
+            if let Some(krate) = index.rust_crates.get(first) {
+                if let Some((found, tail)) =
+                    resolve_module_segments_with_tail(index, &krate.src_dir, &segments[1..])
+                {
+                    return Some((found, to_owned_tail(tail), is_wildcard));
+                }
+                if let Some(entry) = krate.lib_entry.clone().or_else(|| krate.bin_entry.clone()) {
+                    return Some((entry, to_owned_tail(&segments[1..]), is_wildcard));
+                }
+            }
+            let mod_dir = current_module_dir(from_file);
+            if let Some((found, tail)) =
+                resolve_module_segments_with_tail(index, &mod_dir, &segments)
+            {
+                return Some((found, to_owned_tail(tail), is_wildcard));
+            }
+            None
+        }
+    }
+}
+
 fn resolve_rust_import_inner(
     index: &ProjectIndex,
     from_file: &str,
@@ -245,6 +361,20 @@ fn resolve_rust_import_inner(
             ResolveOutcome::External(first.to_string())
         }
     }
+}
+
+fn integration_test_crate_root(index: &ProjectIndex, from_file: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = from_file.split('/').collect();
+    for (i, &seg) in parts.iter().enumerate() {
+        if seg == "tests" && i + 2 < parts.len() {
+            let test_dir = parts[..=i + 1].join("/");
+            let main_rs = join_posix(&test_dir, "main.rs");
+            if index.known_files.contains(&main_rs) {
+                return Some((test_dir, main_rs));
+            }
+        }
+    }
+    None
 }
 
 fn follow_reexport_chain(index: &ProjectIndex, start_file: &str, tail: &[&str]) -> String {
