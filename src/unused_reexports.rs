@@ -8,7 +8,7 @@
 
 mod extract;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,8 +23,52 @@ use crate::scanner;
 
 use self::extract::{FileExtraction, ReExportItem, extract_file};
 
-type UsedSymbolsMap = HashMap<String, HashMap<Vec<String>, HashSet<String>>>;
-type WildcardUsedMap = HashMap<String, HashSet<Vec<String>>>;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SymbolKey {
+    file: String,
+    mod_path: Vec<String>,
+    symbol: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ModuleKey {
+    file: String,
+    mod_path: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ReexportTarget {
+    Symbol(SymbolKey),
+    Wildcard(ModuleKey),
+}
+
+type ModuleTarget = (String, Vec<String>);
+type LocalModuleBindings = HashMap<(Vec<String>, String), Vec<ModuleTarget>>;
+
+#[derive(Debug, Default)]
+struct UsageGraph {
+    used_symbols: HashSet<SymbolKey>,
+    wildcard_used: HashSet<ModuleKey>,
+    reexport_edges: HashMap<SymbolKey, Vec<ReexportTarget>>,
+}
+
+impl UsageGraph {
+    fn mark_symbol(&mut self, file: String, mod_path: Vec<String>, symbol: String) {
+        self.used_symbols.insert(SymbolKey {
+            file,
+            mod_path,
+            symbol,
+        });
+    }
+
+    fn mark_wildcard(&mut self, file: String, mod_path: Vec<String>) {
+        self.wildcard_used.insert(ModuleKey { file, mod_path });
+    }
+
+    fn add_edge(&mut self, from: SymbolKey, target: ReexportTarget) {
+        self.reexport_edges.entry(from).or_default().push(target);
+    }
+}
 
 /// A named re-export that is not referenced by any file (including tests) in the workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,34 +140,46 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
     let index = ProjectIndex::build(&config.root, &parsed_files);
     let resolvers = BuiltinResolvers::new(&config.root);
 
-    let mut used_symbols: UsedSymbolsMap = HashMap::new();
-    let mut wildcard_used: WildcardUsedMap = HashMap::new();
+    let mut graph = UsageGraph::default();
 
     for (parsed_file, (caller_path, lang, extraction)) in parsed_files.iter().zip(&extractions) {
         match lang {
             Language::Rust => {
-                collect_rust_usages(
-                    &index,
-                    caller_path,
-                    extraction,
-                    &mut used_symbols,
-                    &mut wildcard_used,
-                );
+                collect_rust_usages(&index, caller_path, extraction, &mut graph);
             }
             Language::TypeScript | Language::JavaScript | Language::Vue => {
                 let resolver = resolvers.for_file(parsed_file);
-                collect_js_ts_usages(
-                    &index,
-                    resolver,
-                    caller_path,
-                    extraction,
-                    &mut used_symbols,
-                    &mut wildcard_used,
-                );
+                collect_js_ts_usages(&index, resolver, caller_path, extraction, &mut graph);
             }
             Language::Python | Language::Go => {}
         }
     }
+
+    let mut reexports_by_module: HashMap<ModuleKey, Vec<SymbolKey>> = HashMap::new();
+    for (file_path, _, extraction) in &extractions {
+        let is_root_file = entry_points.is_match(file_path) || ignored.is_match(file_path);
+        for item in &extraction.reexports {
+            let sym_key = SymbolKey {
+                file: item.file.clone(),
+                mod_path: item.module_path.clone(),
+                symbol: item.symbol.clone(),
+            };
+            let mod_key = ModuleKey {
+                file: item.file.clone(),
+                mod_path: item.module_path.clone(),
+            };
+            reexports_by_module
+                .entry(mod_key)
+                .or_default()
+                .push(sym_key.clone());
+
+            if is_root_file || has_local_identifier_use(item, extraction) {
+                graph.used_symbols.insert(sym_key);
+            }
+        }
+    }
+
+    propagate_usages(&mut graph, &reexports_by_module);
 
     let mut reexports_checked = 0usize;
     let mut unused = Vec::new();
@@ -134,7 +190,12 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
         }
         for item in &extraction.reexports {
             reexports_checked += 1;
-            if is_reexport_used(item, extraction, &used_symbols, &wildcard_used) {
+            let key = SymbolKey {
+                file: item.file.clone(),
+                mod_path: item.module_path.clone(),
+                symbol: item.symbol.clone(),
+            };
+            if graph.used_symbols.contains(&key) {
                 continue;
             }
             unused.push(UnusedReexport {
@@ -162,102 +223,204 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
     })
 }
 
-fn mark_symbol_used(
-    used_symbols: &mut UsedSymbolsMap,
-    file: &str,
-    mod_path: &[String],
-    symbol: &str,
+fn propagate_usages(
+    graph: &mut UsageGraph,
+    reexports_by_module: &HashMap<ModuleKey, Vec<SymbolKey>>,
 ) {
-    if let Some(mods) = used_symbols.get_mut(file) {
-        if let Some(syms) = mods.get_mut(mod_path) {
-            if !syms.contains(symbol) {
-                syms.insert(symbol.to_string());
+    let mut queue: VecDeque<ReexportTarget> = graph
+        .wildcard_used
+        .iter()
+        .cloned()
+        .map(ReexportTarget::Wildcard)
+        .chain(
+            graph
+                .used_symbols
+                .iter()
+                .cloned()
+                .map(ReexportTarget::Symbol),
+        )
+        .collect();
+
+    while let Some(item) = queue.pop_front() {
+        match item {
+            ReexportTarget::Wildcard(mod_key) => {
+                if let Some(syms) = reexports_by_module.get(&mod_key) {
+                    for sym in syms {
+                        if graph.used_symbols.insert(sym.clone()) {
+                            queue.push_back(ReexportTarget::Symbol(sym.clone()));
+                        }
+                    }
+                }
             }
-        } else {
-            let mut syms = HashSet::new();
-            syms.insert(symbol.to_string());
-            mods.insert(mod_path.to_vec(), syms);
+            ReexportTarget::Symbol(sym_key) => {
+                if let Some(targets) = graph.reexport_edges.get(&sym_key) {
+                    for target in targets {
+                        match target {
+                            ReexportTarget::Symbol(target_sym) => {
+                                if graph.used_symbols.insert(target_sym.clone()) {
+                                    queue.push_back(ReexportTarget::Symbol(target_sym.clone()));
+                                }
+                            }
+                            ReexportTarget::Wildcard(target_mod) => {
+                                if graph.wildcard_used.insert(target_mod.clone()) {
+                                    queue.push_back(ReexportTarget::Wildcard(target_mod.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-    } else {
-        let mut syms = HashSet::new();
-        syms.insert(symbol.to_string());
-        let mut mods = HashMap::new();
-        mods.insert(mod_path.to_vec(), syms);
-        used_symbols.insert(file.to_string(), mods);
     }
 }
 
-fn mark_wildcard_used(wildcard_used: &mut WildcardUsedMap, file: &str, mod_path: &[String]) {
-    if let Some(mods) = wildcard_used.get_mut(file) {
-        if !mods.contains(mod_path) {
-            mods.insert(mod_path.to_vec());
+fn resolve_rust_ref_with_mod_path(
+    index: &ProjectIndex,
+    caller_path: &str,
+    in_mod_path: &[String],
+    specifier: &str,
+) -> Option<(String, Vec<String>, bool)> {
+    if !in_mod_path.is_empty() {
+        let segments: Vec<&str> = specifier.split("::").filter(|s| !s.is_empty()).collect();
+
+        match segments.first().copied() {
+            Some("self") => {
+                let mut rewritten: Vec<&str> = Vec::new();
+                rewritten.push("self");
+                rewritten.extend(in_mod_path.iter().map(String::as_str));
+                rewritten.extend_from_slice(&segments[1..]);
+                return rust::resolve_rust_import_with_tail(
+                    index,
+                    caller_path,
+                    &rewritten.join("::"),
+                );
+            }
+            Some("super") => {
+                let ups = segments.iter().take_while(|s| **s == "super").count();
+                let mut rewritten: Vec<&str> = Vec::new();
+                if ups <= in_mod_path.len() {
+                    rewritten.push("self");
+                    rewritten.extend(
+                        in_mod_path[..in_mod_path.len() - ups]
+                            .iter()
+                            .map(String::as_str),
+                    );
+                } else {
+                    rewritten.extend(std::iter::repeat_n("super", ups - in_mod_path.len()));
+                }
+                rewritten.extend_from_slice(&segments[ups..]);
+                return rust::resolve_rust_import_with_tail(
+                    index,
+                    caller_path,
+                    &rewritten.join("::"),
+                );
+            }
+            _ => {}
         }
-    } else {
-        let mut mods = HashSet::new();
-        mods.insert(mod_path.to_vec());
-        wildcard_used.insert(file.to_string(), mods);
     }
+
+    rust::resolve_rust_import_with_tail(index, caller_path, specifier)
 }
 
 fn collect_rust_usages(
     index: &ProjectIndex,
     caller_path: &str,
     extraction: &FileExtraction,
-    used_symbols: &mut UsedSymbolsMap,
-    wildcard_used: &mut WildcardUsedMap,
+    graph: &mut UsageGraph,
 ) {
-    let mut local_module_bindings: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let mut local_module_bindings: LocalModuleBindings = HashMap::new();
 
     for r in &extraction.rust_refs {
         let Some((target_file, tail_owned, is_wildcard)) =
-            rust::resolve_rust_import_with_tail(index, caller_path, &r.specifier)
+            resolve_rust_ref_with_mod_path(index, caller_path, &r.in_mod_path, &r.specifier)
         else {
             continue;
         };
 
-        if target_file == caller_path {
-            if r.is_reexport || is_wildcard {
+        if is_wildcard {
+            // Skip child/same-module glob imports of an ancestor in the same file (e.g.
+            // `#[cfg(test)] mod tests { use super::*; }`), which are tracked per-symbol via
+            // `local_identifiers`.
+            if target_file == caller_path && r.in_mod_path.starts_with(&tail_owned) {
                 continue;
             }
-            // Cross-inline-module reference within the same file (e.g. `use super::foo::Bar;`).
-            for i in 0..tail_owned.len() {
-                let mod_prefix = &tail_owned[..i];
-                if mod_prefix != r.in_mod_path.as_slice() {
-                    mark_symbol_used(used_symbols, &target_file, mod_prefix, &tail_owned[i]);
-                }
-            }
-            continue;
-        }
-
-        if is_wildcard {
-            mark_wildcard_used(wildcard_used, &target_file, &tail_owned);
+            graph.mark_wildcard(target_file, tail_owned);
             continue;
         }
 
         if let Some(binding) = &r.local_binding {
             local_module_bindings
-                .insert(binding.clone(), (target_file.clone(), tail_owned.clone()));
+                .entry((r.in_mod_path.clone(), binding.clone()))
+                .or_default()
+                .push((target_file.clone(), tail_owned.clone()));
         }
 
-        for i in 0..tail_owned.len() {
-            mark_symbol_used(used_symbols, &target_file, &tail_owned[..i], &tail_owned[i]);
+        if let Some(reexport_sym) = &r.reexport_symbol {
+            let from = SymbolKey {
+                file: caller_path.to_string(),
+                mod_path: r.in_mod_path.clone(),
+                symbol: reexport_sym.clone(),
+            };
+            for i in 0..tail_owned.len() {
+                let target = SymbolKey {
+                    file: target_file.clone(),
+                    mod_path: tail_owned[..i].to_vec(),
+                    symbol: tail_owned[i].clone(),
+                };
+                if target != from {
+                    graph.add_edge(from.clone(), ReexportTarget::Symbol(target));
+                }
+            }
+        } else {
+            for i in 0..tail_owned.len() {
+                if target_file == caller_path && &tail_owned[..i] == r.in_mod_path.as_slice() {
+                    continue;
+                }
+                graph.mark_symbol(
+                    target_file.clone(),
+                    tail_owned[..i].to_vec(),
+                    tail_owned[i].clone(),
+                );
+            }
         }
     }
 
-    // Resolve `binding::Symbol` or `binding::submod::Symbol` for imported modules/namespaces.
-    for segs in &extraction.scoped_paths {
-        let Some(first) = segs.first() else {
+    // Resolve `binding::Symbol` or `binding::submod::Symbol` for imported modules/namespaces,
+    // searching from the innermost enclosing inline module up to the file root.
+    for scoped in &extraction.scoped_paths {
+        let Some(first) = scoped.segments.first() else {
             continue;
         };
-        let Some((target_file, base_mod)) = local_module_bindings.get(first) else {
+        let Some(targets) =
+            resolve_scoped_binding(&local_module_bindings, &scoped.in_mod_path, first)
+        else {
             continue;
         };
-        for i in 1..segs.len() {
-            let mut mod_prefix = base_mod.clone();
-            mod_prefix.extend_from_slice(&segs[1..i]);
-            mark_symbol_used(used_symbols, target_file, &mod_prefix, &segs[i]);
+        for (target_file, base_mod) in targets {
+            for i in 1..scoped.segments.len() {
+                let mut mod_prefix = base_mod.clone();
+                mod_prefix.extend_from_slice(&scoped.segments[1..i]);
+                if target_file == caller_path && mod_prefix == scoped.in_mod_path {
+                    continue;
+                }
+                graph.mark_symbol(target_file.clone(), mod_prefix, scoped.segments[i].clone());
+            }
         }
     }
+}
+
+fn resolve_scoped_binding<'a>(
+    bindings: &'a LocalModuleBindings,
+    in_mod_path: &[String],
+    name: &str,
+) -> Option<&'a Vec<ModuleTarget>> {
+    for depth in (0..=in_mod_path.len()).rev() {
+        let key = (in_mod_path[..depth].to_vec(), name.to_string());
+        if let Some(targets) = bindings.get(&key) {
+            return Some(targets);
+        }
+    }
+    None
 }
 
 fn collect_js_ts_usages(
@@ -265,8 +428,7 @@ fn collect_js_ts_usages(
     resolver: &dyn ImportResolver,
     caller_path: &str,
     extraction: &FileExtraction,
-    used_symbols: &mut UsedSymbolsMap,
-    wildcard_used: &mut WildcardUsedMap,
+    graph: &mut UsageGraph,
 ) {
     for imp in &extraction.js_imports {
         let raw = RawImport {
@@ -284,56 +446,89 @@ fn collect_js_ts_usages(
         }
 
         if imp.is_wildcard {
-            mark_wildcard_used(wildcard_used, &target_file, &[]);
+            graph.mark_wildcard(target_file, Vec::new());
             continue;
         }
 
         for name in &imp.imported_names {
-            mark_symbol_used(used_symbols, &target_file, &[], name);
+            graph.mark_symbol(target_file.clone(), Vec::new(), name.clone());
         }
 
         if let Some(ns) = &imp.namespace_binding {
-            if let Some(props) = extraction.member_accesses.get(ns)
+            if extraction.opaque_ident_uses.contains(ns) {
+                graph.mark_wildcard(target_file, Vec::new());
+            } else if let Some(props) = extraction.member_accesses.get(ns)
                 && !props.is_empty()
             {
                 for prop in props {
-                    mark_symbol_used(used_symbols, &target_file, &[], prop);
+                    graph.mark_symbol(target_file.clone(), Vec::new(), prop.clone());
                 }
             } else {
-                mark_wildcard_used(wildcard_used, &target_file, &[]);
+                graph.mark_wildcard(target_file, Vec::new());
             }
+        }
+    }
+
+    for reexp in &extraction.js_reexports {
+        let raw = RawImport {
+            specifier: reexp.specifier.clone(),
+            kind: ImportKind::Import,
+            line: 0,
+            symbols: Vec::new(),
+        };
+        let ResolveOutcome::Internal(target_file) = resolver.resolve(index, caller_path, &raw)
+        else {
+            continue;
+        };
+        if target_file == caller_path {
+            continue;
+        }
+
+        if reexp.is_bare_wildcard {
+            graph.mark_wildcard(target_file, Vec::new());
+            continue;
+        }
+
+        for (exported, orig) in &reexp.named_pairs {
+            let from = SymbolKey {
+                file: caller_path.to_string(),
+                mod_path: Vec::new(),
+                symbol: exported.clone(),
+            };
+            let target = SymbolKey {
+                file: target_file.clone(),
+                mod_path: Vec::new(),
+                symbol: orig.clone(),
+            };
+            if target != from {
+                graph.add_edge(from, ReexportTarget::Symbol(target));
+            }
+        }
+
+        if let Some(ns_name) = &reexp.namespace_export {
+            let from = SymbolKey {
+                file: caller_path.to_string(),
+                mod_path: Vec::new(),
+                symbol: ns_name.clone(),
+            };
+            graph.add_edge(
+                from,
+                ReexportTarget::Wildcard(ModuleKey {
+                    file: target_file,
+                    mod_path: Vec::new(),
+                }),
+            );
         }
     }
 }
 
-fn is_reexport_used(
-    item: &ReExportItem,
-    extraction: &FileExtraction,
-    used_symbols: &UsedSymbolsMap,
-    wildcard_used: &WildcardUsedMap,
-) -> bool {
-    if used_symbols
-        .get(item.file.as_str())
-        .and_then(|mods| mods.get(item.module_path.as_slice()))
-        .is_some_and(|syms| syms.contains(item.symbol.as_str()))
-    {
-        return true;
-    }
-
-    if wildcard_used
-        .get(item.file.as_str())
-        .is_some_and(|mods| mods.contains(item.module_path.as_slice()))
-    {
-        return true;
-    }
-
+fn has_local_identifier_use(item: &ReExportItem, extraction: &FileExtraction) -> bool {
     // Same-file usage inside the re-export's own inline module (or any child inline module, such as
     // `#[cfg(test)] mod tests`): Rust `pub use` also brings the symbol into local scope.
-    for (mod_path, idents) in &extraction.local_identifiers {
-        if mod_path.starts_with(&item.module_path) && idents.contains(&item.symbol) {
-            return true;
-        }
-    }
-
-    false
+    extraction
+        .local_identifiers
+        .iter()
+        .any(|(mod_path, idents)| {
+            mod_path.starts_with(&item.module_path) && idents.contains(&item.symbol)
+        })
 }

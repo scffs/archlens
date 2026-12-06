@@ -21,7 +21,13 @@ pub(super) struct ReExportItem {
 pub(super) struct RustRef {
     pub specifier: String,
     pub local_binding: Option<String>,
-    pub is_reexport: bool,
+    pub reexport_symbol: Option<String>,
+    pub in_mod_path: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ScopedPathRef {
+    pub segments: Vec<String>,
     pub in_mod_path: Vec<String>,
 }
 
@@ -33,14 +39,24 @@ pub(super) struct JsImportRef {
     pub namespace_binding: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct JsReexportRef {
+    pub specifier: String,
+    pub named_pairs: Vec<(String, String)>,
+    pub namespace_export: Option<String>,
+    pub is_bare_wildcard: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct FileExtraction {
     pub reexports: Vec<ReExportItem>,
     pub rust_refs: Vec<RustRef>,
     pub js_imports: Vec<JsImportRef>,
+    pub js_reexports: Vec<JsReexportRef>,
     pub local_identifiers: HashMap<Vec<String>, HashSet<String>>,
-    pub scoped_paths: Vec<Vec<String>>,
+    pub scoped_paths: Vec<ScopedPathRef>,
     pub member_accesses: HashMap<String, HashSet<String>>,
+    pub opaque_ident_uses: HashSet<String>,
 }
 
 pub(super) fn extract_file(
@@ -89,6 +105,7 @@ fn walk_rust_items(
     out: &mut FileExtraction,
 ) {
     let mut cursor = container.walk();
+    let mut container_in_cfg_test = in_cfg_test;
     let mut pending_cfg_test = false;
 
     for child in container.children(&mut cursor) {
@@ -99,14 +116,17 @@ fn walk_rust_items(
             }
             continue;
         }
-        if matches!(
-            kind,
-            "line_comment" | "block_comment" | "inner_attribute_item"
-        ) {
+        if kind == "inner_attribute_item" {
+            if is_cfg_test_attr(child, source) {
+                container_in_cfg_test = true;
+            }
+            continue;
+        }
+        if matches!(kind, "line_comment" | "block_comment") {
             continue;
         }
 
-        let child_in_cfg_test = in_cfg_test || pending_cfg_test;
+        let child_in_cfg_test = container_in_cfg_test || pending_cfg_test;
         pending_cfg_test = false;
 
         match kind {
@@ -162,12 +182,16 @@ fn collect_rust_body(
                     out.rust_refs.push(RustRef {
                         specifier: segs.join("::"),
                         local_binding: None,
-                        is_reexport: false,
+                        reexport_symbol: None,
                         in_mod_path: mod_stack.clone(),
                     });
                 }
-                out.scoped_paths.push(segs);
+                out.scoped_paths.push(ScopedPathRef {
+                    segments: segs,
+                    in_mod_path: mod_stack.clone(),
+                });
             }
+            collect_rust_scoped_nested(node, rel_path, source, mod_stack, in_cfg_test, out);
             return;
         }
         "identifier" | "type_identifier" => {
@@ -186,6 +210,33 @@ fn collect_rust_body(
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_rust_body(child, rel_path, source, mod_stack, in_cfg_test, out);
+    }
+}
+
+fn collect_rust_scoped_nested(
+    mut node: Node<'_>,
+    rel_path: &str,
+    source: &str,
+    mod_stack: &mut Vec<String>,
+    in_cfg_test: bool,
+    out: &mut FileExtraction,
+) {
+    while matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier") {
+        let Some(path) = node.child_by_field_name("path") else {
+            break;
+        };
+        if matches!(
+            path.kind(),
+            "identifier" | "crate" | "super" | "self" | "type_identifier"
+        ) {
+            break;
+        }
+        if matches!(path.kind(), "scoped_identifier" | "scoped_type_identifier") {
+            node = path;
+            continue;
+        }
+        collect_rust_body(path, rel_path, source, mod_stack, in_cfg_test, out);
+        break;
     }
 }
 
@@ -217,11 +268,14 @@ fn collect_rust_token_tree_paths(
                     out.rust_refs.push(RustRef {
                         specifier: segs.join("::"),
                         local_binding: None,
-                        is_reexport: false,
+                        reexport_symbol: None,
                         in_mod_path: mod_stack.to_vec(),
                     });
                 }
-                out.scoped_paths.push(segs);
+                out.scoped_paths.push(ScopedPathRef {
+                    segments: segs,
+                    in_mod_path: mod_stack.to_vec(),
+                });
             }
             i = j;
         } else {
@@ -271,7 +325,7 @@ fn collect_rust_use(
         if item.specifier.is_empty() {
             continue;
         }
-        if is_pub
+        let reexport_symbol = if is_pub
             && !in_cfg_test
             && !item.is_wildcard
             && let Some(symbol) = &item.exported_name
@@ -284,12 +338,15 @@ fn collect_rust_use(
                 specifier: item.specifier.clone(),
                 module_path: mod_stack.to_vec(),
             });
-        }
+            Some(symbol.clone())
+        } else {
+            None
+        };
 
         out.rust_refs.push(RustRef {
             specifier: item.specifier,
             local_binding: item.exported_name,
-            is_reexport: is_pub,
+            reexport_symbol,
             in_mod_path: mod_stack.to_vec(),
         });
     }
@@ -417,11 +474,36 @@ fn extract_vue(rel_path: &str, source: &str) -> Result<FileExtraction> {
         let part = extract_js_ts(rel_path, &block.content, &lang, block.start_line_offset)?;
         combined.reexports.extend(part.reexports);
         combined.js_imports.extend(part.js_imports);
+        combined.js_reexports.extend(part.js_reexports);
         for (k, v) in part.member_accesses {
             combined.member_accesses.entry(k).or_default().extend(v);
         }
+        combined.opaque_ident_uses.extend(part.opaque_ident_uses);
     }
+    collect_vue_template_identifiers(source, &mut combined.opaque_ident_uses);
     Ok(combined)
+}
+
+fn collect_vue_template_identifiers(source: &str, out: &mut HashSet<String>) {
+    let lower = source.to_ascii_lowercase();
+    let Some(open_pos) = lower.find("<template") else {
+        return;
+    };
+    let Some(close_pos) = lower.rfind("</template>") else {
+        return;
+    };
+    let Some(section) = source.get(open_pos..close_pos) else {
+        return;
+    };
+    let Some((_, template)) = section.split_once('>') else {
+        return;
+    };
+
+    for token in template.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')) {
+        if !token.is_empty() {
+            out.insert(token.to_string());
+        }
+    }
 }
 
 fn extract_js_ts(
@@ -471,7 +553,7 @@ fn walk_js_node(
                 return;
             }
         }
-        "member_expression" => {
+        "member_expression" | "nested_identifier" => {
             if let (Some(obj), Some(prop)) = (
                 node.child_by_field_name("object"),
                 node.child_by_field_name("property"),
@@ -482,14 +564,13 @@ fn walk_js_node(
                     node_text(obj, source).trim(),
                     node_text(prop, source).trim(),
                 );
+                return;
             }
         }
         "nested_type_identifier" => {
             if let (Some(module), Some(name)) = (
-                node.child_by_field_name("module")
-                    .or_else(|| node.named_child(0)),
-                node.child_by_field_name("name")
-                    .or_else(|| node.named_child(1)),
+                node.child_by_field_name("module"),
+                node.child_by_field_name("name"),
             ) && module.kind() == "identifier"
             {
                 record_member_access(
@@ -497,18 +578,15 @@ fn walk_js_node(
                     node_text(module, source).trim(),
                     node_text(name, source).trim(),
                 );
+                return;
             }
         }
-        "nested_identifier" | "qualified_type" => {
-            if let (Some(obj), Some(prop)) = (node.named_child(0), node.named_child(1))
-                && obj.kind() == "identifier"
-            {
-                record_member_access(
-                    out,
-                    node_text(obj, source).trim(),
-                    node_text(prop, source).trim(),
-                );
+        "identifier" | "shorthand_property_identifier" => {
+            let text = node_text(node, source).trim();
+            if !text.is_empty() {
+                out.opaque_ident_uses.insert(text.to_string());
             }
+            return;
         }
         _ => {}
     }
@@ -578,7 +656,8 @@ fn collect_js_reexport(
     line_offset: usize,
     out: &mut FileExtraction,
 ) {
-    let mut imported_names = Vec::new();
+    let mut named_pairs = Vec::new();
+    let mut namespace_export = None;
     let mut has_export_clause = false;
     let mut has_namespace_export = false;
     let mut cursor = export_node.walk();
@@ -590,26 +669,26 @@ fn collect_js_reexport(
                 let mut inner = child.walk();
                 for spec in child.named_children(&mut inner) {
                     if spec.kind() == "export_specifier" {
-                        let orig = spec
-                            .child_by_field_name("name")
-                            .map_or_default(|n| node_text(n, source).trim().to_string());
-                        let alias = spec
+                        let Some(name_node) = spec.child_by_field_name("name") else {
+                            continue;
+                        };
+                        let orig = node_text(name_node, source).trim().to_string();
+                        if orig.is_empty() {
+                            continue;
+                        }
+                        let exported = spec
                             .child_by_field_name("alias")
                             .map(|n| node_text(n, source).trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        let exported = alias.unwrap_or_else(|| orig.clone());
-                        if !orig.is_empty() {
-                            imported_names.push(orig);
-                        }
-                        if !exported.is_empty() {
-                            out.reexports.push(ReExportItem {
-                                file: rel_path.to_string(),
-                                line: spec.start_position().row + 1 + line_offset,
-                                symbol: exported,
-                                specifier: specifier.to_string(),
-                                module_path: Vec::new(),
-                            });
-                        }
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| orig.clone());
+                        named_pairs.push((exported.clone(), orig));
+                        out.reexports.push(ReExportItem {
+                            file: rel_path.to_string(),
+                            line: spec.start_position().row + 1 + line_offset,
+                            symbol: exported,
+                            specifier: specifier.to_string(),
+                            module_path: Vec::new(),
+                        });
                     }
                 }
             }
@@ -620,6 +699,7 @@ fn collect_js_reexport(
                     if id.kind() == "identifier" {
                         let name = node_text(id, source).trim();
                         if !name.is_empty() {
+                            namespace_export = Some(name.to_string());
                             out.reexports.push(ReExportItem {
                                 file: rel_path.to_string(),
                                 line: id.start_position().row + 1 + line_offset,
@@ -635,11 +715,11 @@ fn collect_js_reexport(
         }
     }
 
-    let is_wildcard = !has_export_clause && !has_namespace_export;
-    out.js_imports.push(JsImportRef {
+    let is_bare_wildcard = !has_export_clause && !has_namespace_export;
+    out.js_reexports.push(JsReexportRef {
         specifier: specifier.to_string(),
-        imported_names,
-        is_wildcard: is_wildcard || has_namespace_export,
-        namespace_binding: None,
+        named_pairs,
+        namespace_export,
+        is_bare_wildcard,
     });
 }
