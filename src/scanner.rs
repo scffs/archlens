@@ -25,7 +25,7 @@ pub(crate) fn scan_repository_with(
     config: &AnalysisConfig,
     detect_language: impl Fn(&str) -> Option<Language>,
 ) -> Result<Vec<ScannedFile>> {
-    if !config.root.exists() {
+    if !config.root.is_dir() {
         return Err(ArchLensError::InvalidRoot(config.root.clone()));
     }
 

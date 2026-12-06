@@ -111,6 +111,60 @@ fn cycle_cuts_keep_the_total_cost_of_overlapping_cycles_low() {
     }
 }
 
+#[test]
+fn cycle_cuts_break_multi_cycle_scc_minimally_and_deterministically() {
+    let names = ["a", "b", "c", "d", "e"].map(str::to_owned);
+    let weights = [
+        ((0, 1), 2),
+        ((1, 2), 1),
+        ((2, 0), 3),
+        ((1, 3), 2),
+        ((3, 4), 1),
+        ((4, 1), 4),
+        ((2, 3), 2),
+        ((4, 0), 1),
+        ((3, 2), 3),
+    ];
+    let edges = dependency_edges(&names, &weights);
+
+    let cuts = compute_cycle_break_edges(&[0, 1, 2, 3, 4], &names, &edges);
+    assert_eq!(
+        cuts.iter()
+            .map(|c| (c.from.as_str(), c.to.as_str(), c.weight))
+            .collect::<Vec<_>>(),
+        compute_cycle_break_edges(&[0, 1, 2, 3, 4], &names, &edges)
+            .iter()
+            .map(|c| (c.from.as_str(), c.to.as_str(), c.weight))
+            .collect::<Vec<_>>(),
+        "repeated runs must produce identical deterministic cuts"
+    );
+
+    let mut remaining = DiGraphMap::<&str, usize>::from_edges(
+        weights
+            .iter()
+            .map(|&((from, to), weight)| (names[from].as_str(), names[to].as_str(), weight)),
+    );
+    assert!(is_cyclic_directed(&remaining));
+    for cut in &cuts {
+        remaining
+            .remove_edge(cut.from.as_str(), cut.to.as_str())
+            .expect("each cut must exist in graph");
+    }
+    assert!(!is_cyclic_directed(&remaining));
+
+    // Verify minimality: restoring any single cut must reintroduce a cycle.
+    for cut in &cuts {
+        let mut restored = remaining.clone();
+        restored.add_edge(cut.from.as_str(), cut.to.as_str(), cut.weight);
+        assert!(
+            is_cyclic_directed(&restored),
+            "cut {} -> {} should not be redundant",
+            cut.from,
+            cut.to
+        );
+    }
+}
+
 fn dependency_edges(
     names: &[String],
     weights: &[((usize, usize), usize)],

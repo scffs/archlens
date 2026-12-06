@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Component, Path};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
@@ -22,11 +22,16 @@ pub fn build_glob_set(patterns: &[String]) -> Result<GlobSet> {
         })
 }
 
-/// Convert an absolute path under `root` to a normalized POSIX relative path.
+/// Convert a path under `root` to a normalized POSIX relative path.
 pub fn normalize_rel_path(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.components()
-        .map(|c| c.as_os_str().to_string_lossy())
+        .filter_map(|c| match c {
+            Component::RootDir | Component::CurDir => None,
+            Component::Prefix(_) | Component::ParentDir | Component::Normal(_) => {
+                Some(c.as_os_str().to_string_lossy())
+            }
+        })
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -60,7 +65,7 @@ pub fn join_posix(base: &str, rel: &str) -> String {
     normalize_posix(&combined)
 }
 
-/// Collapse `.` and `..` segments in a POSIX relative path.
+/// Collapse `.` and `..` segments in a POSIX relative path, clamping excess `..` at the root.
 pub fn normalize_posix(raw: &str) -> String {
     let mut stack: Vec<&str> = Vec::new();
     for seg in raw.split('/') {
