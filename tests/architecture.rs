@@ -33,7 +33,15 @@ fn imports_respect_adapter_boundaries() {
                 let domain_imports_adapter = file.path.starts_with("src/domain/")
                     && matches!(
                         module,
-                        Some("git" | "parser" | "plugins" | "report" | "resolver" | "scanner")
+                        Some(
+                            "git"
+                                | "parser"
+                                | "plugins"
+                                | "report"
+                                | "resolver"
+                                | "scanner"
+                                | "unused_reexports"
+                        )
                     );
                 let adapter_imports_dispatcher = [
                     ("src/parser/", "src/parser/mod.rs"),
@@ -45,9 +53,15 @@ fn imports_respect_adapter_boundaries() {
                 });
 
                 let parser_imports_other_stage = file.path.starts_with("src/parser/")
-                    && matches!(module, Some("plugins" | "resolver" | "scanner"));
+                    && matches!(
+                        module,
+                        Some("plugins" | "resolver" | "scanner" | "unused_reexports")
+                    );
                 let resolver_imports_other_stage = file.path.starts_with("src/resolver/")
-                    && matches!(module, Some("parser" | "plugins" | "scanner"));
+                    && matches!(
+                        module,
+                        Some("parser" | "plugins" | "scanner" | "unused_reexports")
+                    );
 
                 let generic_imports_framework = file.path == "src/resolver/js_ts/imports.rs"
                     && matches!(

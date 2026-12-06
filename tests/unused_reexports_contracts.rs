@@ -377,21 +377,23 @@ edition = "2024"
     write(
         dir.path(),
         "src/inner.rs",
-        "pub struct UsedBySibling;\npub struct DeadInA;\npub struct ReexportedOnly;\n",
+        "pub struct UsedBySibling;\npub struct UsedBySiblingScoped;\npub struct DeadInA;\npub struct ReexportedOnly;\n",
     );
     write(
         dir.path(),
         "src/mods.rs",
         r"pub mod a {
     pub use crate::inner::UsedBySibling;
+    pub use crate::inner::UsedBySiblingScoped;
     pub use crate::inner::DeadInA;
 }
 
 pub mod b {
+    use crate::mods::a;
     use crate::mods::a::UsedBySibling;
 
-    pub fn call() -> UsedBySibling {
-        UsedBySibling
+    pub fn call() -> (UsedBySibling, a::UsedBySiblingScoped) {
+        (UsedBySibling, a::UsedBySiblingScoped)
     }
 }
 
@@ -715,4 +717,578 @@ export { vueJsVal } from './impl';
             ("src/ns_barrel.ts", 1, "deadExport"),
         ]
     );
+}
+
+#[test]
+fn rust_same_file_inline_reexport_chains_wildcards_and_super_resolution() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "Cargo.toml",
+        r#"[package]
+name = "demo-app"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    write(
+        dir.path(),
+        "src/lib.rs",
+        "pub mod inner;\npub mod other;\npub mod mods;\nmod consumer;\n",
+    );
+    write(
+        dir.path(),
+        "src/inner.rs",
+        r"pub struct UsedChain;
+pub struct WildTarget;
+pub struct SuperTarget;
+pub struct SuperWild;
+pub struct SelfTarget;
+pub struct EscapedSuper;
+pub struct DeadItem;
+",
+    );
+    write(
+        dir.path(),
+        "src/other.rs",
+        "pub use crate::inner::EscapedSuper;\n",
+    );
+    write(
+        dir.path(),
+        "src/mods.rs",
+        r"pub mod c {
+    pub use crate::inner::UsedChain;
+    pub use crate::inner::DeadItem;
+}
+
+pub mod d {
+    pub use crate::mods::c::UsedChain;
+}
+
+pub mod a {
+    pub use crate::inner::WildTarget;
+}
+
+pub mod b {
+    use crate::mods::a::*;
+
+    pub fn f() -> WildTarget {
+        WildTarget
+    }
+}
+
+pub mod e {
+    pub use crate::inner::SuperTarget;
+}
+
+pub mod f {
+    use super::e::SuperTarget;
+
+    pub fn g() -> SuperTarget {
+        SuperTarget
+    }
+}
+
+pub mod g {
+    pub use crate::inner::SuperWild;
+}
+
+pub mod h {
+    use super::g::*;
+
+    pub fn k() -> SuperWild {
+        SuperWild
+    }
+}
+
+pub mod outer {
+    pub mod inner_m {
+        pub use crate::inner::SelfTarget;
+    }
+
+    pub fn use_self() -> self::inner_m::SelfTarget {
+        self::inner_m::SelfTarget
+    }
+
+    pub fn use_escaped() {
+        use super::super::other::EscapedSuper;
+        let _ = EscapedSuper;
+    }
+}
+",
+    );
+    write(
+        dir.path(),
+        "src/consumer.rs",
+        r"use crate::mods::d::UsedChain;
+
+pub fn run() -> UsedChain {
+    UsedChain
+}
+",
+    );
+
+    let cfg = AnalysisConfig {
+        root: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    let report = find_unused_reexports(&cfg).expect("scan succeeds");
+    let unused_names: Vec<&str> = report.unused.iter().map(|u| u.symbol.as_str()).collect();
+    assert_eq!(unused_names, vec!["DeadItem"]);
+}
+
+#[test]
+fn rust_ufcs_and_turbofish_scoped_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "Cargo.toml",
+        r#"[package]
+name = "demo-app"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    write(
+        dir.path(),
+        "src/lib.rs",
+        "mod inner;\npub mod facade;\npub mod other;\nmod consumer;\n",
+    );
+    write(
+        dir.path(),
+        "src/inner.rs",
+        r"pub struct Wrapper<T>(pub T);
+impl<T> Wrapper<T> {
+    pub fn new() -> Self { todo!() }
+}
+pub struct Arg;
+pub trait MyTrait {
+    type Assoc;
+}
+pub struct DeadItem;
+",
+    );
+    write(
+        dir.path(),
+        "src/facade.rs",
+        r"pub use crate::inner::Wrapper;
+pub use crate::inner::MyTrait;
+pub use crate::inner::DeadItem;
+",
+    );
+    write(dir.path(), "src/other.rs", "pub use crate::inner::Arg;\n");
+    write(
+        dir.path(),
+        "src/consumer.rs",
+        r"pub struct Local;
+impl crate::facade::MyTrait for Local {
+    type Assoc = ();
+}
+
+pub fn call_turbofish() {
+    let _ = crate::facade::Wrapper::<crate::other::Arg>::new();
+}
+
+pub fn use_ufcs(_: <Local as crate::facade::MyTrait>::Assoc) {}
+",
+    );
+
+    let cfg = AnalysisConfig {
+        root: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    let report = find_unused_reexports(&cfg).expect("scan succeeds");
+    let unused_names: Vec<&str> = report.unused.iter().map(|u| u.symbol.as_str()).collect();
+    assert_eq!(unused_names, vec!["DeadItem"]);
+}
+
+#[test]
+fn js_ts_vue_mixed_namespace_usage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/impl.ts",
+        r"export const foo = 1;
+export const bar = 2;
+export const extra = 3;
+export const dead = 4;
+export namespace Sub {
+    export type Item = string;
+}
+",
+    );
+    write(
+        dir.path(),
+        "src/barrel_destruct.ts",
+        "export { foo, bar, extra } from './impl';\n",
+    );
+    write(
+        dir.path(),
+        "src/barrel_index.ts",
+        "export { foo, bar } from './impl';\n",
+    );
+    write(
+        dir.path(),
+        "src/barrel_value.ts",
+        "export { foo, bar } from './impl';\n",
+    );
+    write(
+        dir.path(),
+        "src/barrel_vue.ts",
+        "export { foo, bar } from './impl';\n",
+    );
+    write(
+        dir.path(),
+        "src/barrel_vue_script_only.ts",
+        "export { foo, dead } from './impl';\n",
+    );
+    write(
+        dir.path(),
+        "src/barrel_pure.ts",
+        "export { foo, dead } from './impl';\n",
+    );
+    write(
+        dir.path(),
+        "src/barrel_nested_type.ts",
+        "export { Sub, dead } from './impl';\n",
+    );
+    write(
+        dir.path(),
+        "src/consumer.ts",
+        r"import * as destructured from './barrel_destruct';
+import * as indexed from './barrel_index';
+import * as passed from './barrel_value';
+import * as pure from './barrel_pure';
+import * as deepNs from './barrel_nested_type';
+
+export type DeepItem = deepNs.Sub.Item;
+
+const key = 'bar';
+export function run() {
+    destructured.foo;
+    const { bar } = destructured;
+    indexed.foo;
+    const v = indexed[key];
+    passed.foo;
+    console.log(bar, v, passed, pure.foo);
+}
+",
+    );
+    write(
+        dir.path(),
+        "src/App.vue",
+        r#"<script setup lang="ts">
+import * as $api_1 from './barrel_vue';
+import * as scriptOnly from './barrel_vue_script_only';
+console.log($api_1.foo, scriptOnly.foo);
+</script>
+<template lang="html" data-view="main">
+  <div class="box" :title="$api_1.bar">{{ $api_1.bar }}</div>
+</template>
+<style scoped>
+/* scriptOnly mentioned outside template must not mark barrel_vue_script_only wildcard-used */
+.scriptOnly { color: red; }
+</style>
+"#,
+    );
+
+    let cfg = AnalysisConfig {
+        root: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    let report = find_unused_reexports(&cfg).expect("scan succeeds");
+    let unused: Vec<(&str, &str)> = report
+        .unused
+        .iter()
+        .map(|u| (u.file.as_str(), u.symbol.as_str()))
+        .collect();
+    assert_eq!(
+        unused,
+        vec![
+            ("src/barrel_nested_type.ts", "dead"),
+            ("src/barrel_pure.ts", "dead"),
+            ("src/barrel_vue_script_only.ts", "dead"),
+        ]
+    );
+}
+
+#[test]
+fn dead_barrel_chains_and_mutual_reexport_cycles_rust_and_ts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "Cargo.toml",
+        r#"[package]
+name = "demo-app"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    write(
+        dir.path(),
+        "src/lib.rs",
+        r"mod inner;
+pub mod a;
+pub mod b;
+pub mod cyc_a;
+pub mod cyc_b;
+mod consumer;
+pub use crate::a::EntryChain;
+",
+    );
+    write(
+        dir.path(),
+        "src/inner.rs",
+        "pub struct DeadChain;\npub struct LiveChain;\npub struct EntryChain;\n",
+    );
+    write(
+        dir.path(),
+        "src/a.rs",
+        r"pub use crate::inner::DeadChain;
+pub use crate::inner::LiveChain;
+pub use crate::inner::EntryChain;
+",
+    );
+    write(
+        dir.path(),
+        "src/b.rs",
+        r"pub use crate::a::DeadChain;
+pub use crate::a::LiveChain;
+",
+    );
+    write(dir.path(), "src/cyc_a.rs", "pub use crate::cyc_b::Cyc;\n");
+    write(dir.path(), "src/cyc_b.rs", "pub use crate::cyc_a::Cyc;\n");
+    write(
+        dir.path(),
+        "src/consumer.rs",
+        "use crate::b::LiveChain;\npub fn run() -> LiveChain { LiveChain }\n",
+    );
+
+    // TypeScript dead chain, live chain, mutual cycle, and dead `export * as ns`.
+    write(
+        dir.path(),
+        "web/impl.ts",
+        "export const deadChain = 1;\nexport const liveChain = 2;\nexport const viaDeadNs = 3;\n",
+    );
+    write(
+        dir.path(),
+        "web/a.ts",
+        "export { deadChain, liveChain, viaDeadNs } from './impl';\n",
+    );
+    write(
+        dir.path(),
+        "web/b.ts",
+        "export { deadChain, liveChain } from './a';\nexport * as deadNs from './a';\n",
+    );
+    write(dir.path(), "web/ca.ts", "export { cyc } from './cb';\n");
+    write(dir.path(), "web/cb.ts", "export { cyc } from './ca';\n");
+    write(
+        dir.path(),
+        "web/consumer.ts",
+        "import { liveChain } from './b';\nconsole.log(liveChain);\n",
+    );
+
+    let cfg = AnalysisConfig {
+        root: dir.path().to_path_buf(),
+        unused_reexports: UnusedReexportsConfig {
+            entry_points: vec!["src/lib.rs".to_string()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let report = find_unused_reexports(&cfg).expect("scan succeeds");
+    let unused: Vec<(&str, &str)> = report
+        .unused
+        .iter()
+        .map(|u| (u.file.as_str(), u.symbol.as_str()))
+        .collect();
+    assert_eq!(
+        unused,
+        vec![
+            ("src/a.rs", "DeadChain"),
+            ("src/b.rs", "DeadChain"),
+            ("src/cyc_a.rs", "Cyc"),
+            ("src/cyc_b.rs", "Cyc"),
+            ("web/a.ts", "deadChain"),
+            ("web/a.ts", "viaDeadNs"),
+            ("web/b.ts", "deadChain"),
+            ("web/b.ts", "deadNs"),
+            ("web/ca.ts", "cyc"),
+            ("web/cb.ts", "cyc"),
+        ]
+    );
+}
+
+#[test]
+fn rust_scoped_local_module_bindings_do_not_overwrite_across_modules() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "Cargo.toml",
+        r#"[package]
+name = "demo-app"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    write(
+        dir.path(),
+        "src/lib.rs",
+        "mod inner;\npub mod a;\npub mod b;\nmod consumer;\n",
+    );
+    write(
+        dir.path(),
+        "src/inner.rs",
+        "pub struct Alpha;\npub struct Beta;\npub struct DeadA;\npub struct DeadB;\n",
+    );
+    write(
+        dir.path(),
+        "src/a.rs",
+        r"pub mod sub {
+    pub use crate::inner::Alpha;
+    pub use crate::inner::DeadA;
+}
+",
+    );
+    write(
+        dir.path(),
+        "src/b.rs",
+        r"pub mod sub {
+    pub use crate::inner::Beta;
+    pub use crate::inner::DeadB;
+}
+",
+    );
+    write(
+        dir.path(),
+        "src/consumer.rs",
+        r"mod m1 {
+    use crate::a::sub;
+
+    pub fn f() -> sub::Alpha {
+        sub::Alpha
+    }
+}
+
+mod m2 {
+    use crate::b::sub;
+
+    pub fn g() -> sub::Beta {
+        sub::Beta
+    }
+}
+",
+    );
+
+    let cfg = AnalysisConfig {
+        root: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    let report = find_unused_reexports(&cfg).expect("scan succeeds");
+    let unused: Vec<(&str, &str)> = report
+        .unused
+        .iter()
+        .map(|u| (u.file.as_str(), u.symbol.as_str()))
+        .collect();
+    assert_eq!(unused, vec![("src/a.rs", "DeadA"), ("src/b.rs", "DeadB")]);
+}
+
+#[test]
+fn rust_inner_cfg_test_and_pub_crate_reexports() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "Cargo.toml",
+        r#"[package]
+name = "demo-app"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    write(
+        dir.path(),
+        "src/lib.rs",
+        "mod inner;\npub mod facade;\nmod test_only_file;\nmod consumer;\n",
+    );
+    write(
+        dir.path(),
+        "src/inner.rs",
+        "pub struct UsedCrate;\npub struct DeadCrate;\npub struct FileCfgTest;\npub struct ModCfgTest;\n",
+    );
+    write(
+        dir.path(),
+        "src/test_only_file.rs",
+        "#![cfg(test)]\npub use crate::inner::FileCfgTest;\n",
+    );
+    write(
+        dir.path(),
+        "src/facade.rs",
+        r"pub(crate) use crate::inner::{UsedCrate, DeadCrate};
+
+mod inner_tests {
+    #![cfg(test)]
+    pub use crate::inner::ModCfgTest;
+}
+",
+    );
+    write(
+        dir.path(),
+        "src/consumer.rs",
+        "use crate::facade::UsedCrate;\npub fn run() -> UsedCrate { UsedCrate }\n",
+    );
+
+    let cfg = AnalysisConfig {
+        root: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    let report = find_unused_reexports(&cfg).expect("scan succeeds");
+    let unused_names: Vec<&str> = report.unused.iter().map(|u| u.symbol.as_str()).collect();
+    assert_eq!(unused_names, vec!["DeadCrate"]);
+}
+
+#[test]
+fn ts_import_type_export_type_and_cli_exit_code_2() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/types.ts",
+        "export type UsedType = { a: number };\nexport type DeadType = { b: string };\n",
+    );
+    write(
+        dir.path(),
+        "src/barrel.ts",
+        "export type { UsedType, DeadType } from './types';\n",
+    );
+    write(
+        dir.path(),
+        "src/consumer.ts",
+        "import type { UsedType } from './barrel';\nexport type Local = UsedType;\n",
+    );
+
+    let cfg = AnalysisConfig {
+        root: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    let report = find_unused_reexports(&cfg).expect("scan succeeds");
+    let unused_names: Vec<&str> = report.unused.iter().map(|u| u.symbol.as_str()).collect();
+    assert_eq!(unused_names, vec!["DeadType"]);
+
+    let bin = env!("CARGO_BIN_EXE_archlens");
+    let output = Command::new(bin)
+        .args([
+            "unused-reexports",
+            dir.path().to_str().expect("utf8 path"),
+            "--ignore",
+            "[unclosed",
+        ])
+        .output()
+        .expect("run archlens binary");
+    assert_eq!(output.status.code(), Some(2));
 }
