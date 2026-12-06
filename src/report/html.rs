@@ -25,8 +25,9 @@ const SCRIPT_JS: &str = concat!(
 /// Render a fully self-contained interactive HTML report (no CDN or server required).
 pub fn render_html_report(report: &AnalysisReport) -> Result<String> {
     let json = serde_json::to_string(report)?;
-    // Prevent `</script>` sequences inside serialized file paths from prematurely closing the script tag.
-    let safe_json = json.replace("</", "<\\/");
+    // Escape `<` as `\u003c` so serialized strings cannot trigger `</script>`, `<!--`, or `<script`
+    // HTML5 script-data state transitions inside the embedded JSON `<script>` block.
+    let safe_json = json.replace('<', "\\u003c");
 
     let slots = [
         ("__ARCHLENS_STYLE_CSS__", STYLE_CSS),

@@ -59,10 +59,10 @@ impl ProjectIndex {
             let Ok(entry) = entry_result else {
                 continue;
             };
-            let path = entry.path();
-            if !path.is_file() {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
+            let path = entry.path();
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };

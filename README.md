@@ -17,6 +17,8 @@ Standalone Rust library and CLI architecture intelligence tool that combines sta
 - **Declarative architecture rules & PR diff**:
   - `[[layers]]` strict top-down layering + `[[rules]]` (`forbid`, `allow_only`, `public_api` facade checks, optional `allow_dip`)
   - `--baseline <old.json>` and `archlens diff <old.json> <new.json>` for CI drift tracking
+- **Workspace-wide unused re-export detection (`archlens unused-reexports`)**:
+  - Finds unused named re-exports across Rust (`pub use` / `pub(...) use`) and TypeScript / TSX / JavaScript / JSX / Vue SFC (`export { ... } from`, `export * as ... from`), always scanning test files and `#[cfg(test)]` modules for usages
 - **Self-contained interactive HTML workbench** (works offline from `file://`):
   - **Compound Sugiyama Layered Graph** (`Crate -> Module -> File -> Symbol` double-click drill-down), **Blast Radius (Ego)** layout, **Cluster Force** layout, minimap, preserved drag positions
   - **Edge Inspector** (exact `file:line`, imported symbols, DIP/cycle/rule badges, `vscode://` links), **Path Finder** (`Shift+Click` A → B), and **Git Temporal Coupling overlay**
@@ -43,9 +45,73 @@ archlens diff base.json snapshot.json --fail-on-regression
 # Run as a CI architectural gate
 archlens analyze /path/to/repo --view modules --fail-on-cycles --fail-on-rules --max-propagation-cost 0.45
 
-# Create a starter archlens.toml (layers, rules, git lookback, thresholds)
+# Find unused named re-exports across the workspace (CI gate + JSON output)
+archlens unused-reexports /path/to/repo --entry-point "src/lib.rs" --fail-on-unused
+archlens unused-reexports /path/to/repo --json
+
+# Create a starter archlens.toml (layers, rules, git lookback, thresholds, unused_reexports)
 archlens init /path/to/repo
 ```
+
+## Unused re-exports
+
+`archlens unused-reexports [PATH]` scans a workspace for named re-exports that are never referenced by any file in the workspace.
+
+### CLI flags & exit codes
+
+- `-c, --config <FILE>`: path to `archlens.toml` (defaults to `<PATH>/archlens.toml` if present)
+- `--lang <LANGS>`: comma-separated or repeated language filter (`rust`, `ts`, `js`, `vue`; `python` and `go` are currently skipped)
+- `--exclude <GLOB>`: extra glob patterns excluded from scanning altogether (neither reported nor scanned for usages)
+- `--entry-point <GLOB>`: glob patterns for public API entry points whose re-exports are not flagged (still scanned as callers)
+- `--ignore <GLOB>`: glob patterns for files ignored when reporting unused re-exports (still scanned as callers)
+- `--json`: print the JSON report to stdout
+- `--fail-on-unused`: exit with code `1` if any unused re-exports are found (`0` when clean; `2` on I/O or config errors)
+
+### Configuration (`archlens.toml`)
+
+Glob patterns are matched against repository-relative POSIX paths. Unlike top-level `exclude`, files matching `entry_points` or `ignore` are still scanned for usages of other re-exports.
+
+```toml
+[unused_reexports]
+entry_points = ["src/lib.rs", "packages/*/src/index.ts"]
+ignore = ["**/fixtures/**"]
+```
+
+### JSON output schema
+
+With `--json`, `archlens unused-reexports` prints a `UnusedReexportsReport` object to stdout (sorted by `file`, `line`, `symbol`):
+
+```json
+{
+  "root": "/abs/path/to/repo",
+  "files_scanned": 42,
+  "reexports_checked": 18,
+  "unused": [
+    {
+      "file": "src/api/mod.rs",
+      "line": 12,
+      "symbol": "LegacyDto",
+      "specifier": "crate::api::dto::LegacyDto",
+      "module_path": ["v1"]
+    }
+  ]
+}
+```
+
+- `specifier` is the expanded use-tree path in Rust and the module specifier string (e.g. `./dto`) in JS/TS/Vue.
+- `module_path` is omitted when empty and lists enclosing Rust inline `mod` names when present.
+
+### Supported languages & limitations
+
+- **Rust**: checks named and aliased `pub use` / `pub(...) use` (including nested use lists and inline `mod`), resolving cross-crate/workspace paths, scoped paths, and simple `a::b` paths inside macro token trees.
+- **TypeScript / TSX / JavaScript / JSX / Vue SFC**: checks `export { ... } from`, `export { a as b } from`, and `export * as ns from` (including Vue `<script>` / `<script lang="ts">` blocks), resolving `import`, `import type`, `tsconfig.json` / workspace / Nuxt aliases, and namespace member accesses (`ns.prop`, `ns.MyType`).
+- **Tests**: test files and `#[cfg(test)]` modules are always scanned for usages regardless of `include_tests`, while re-exports declared inside `#[cfg(test)]` are not flagged.
+- **Limitations**:
+  - Only **named** re-exports are checked. Wildcard re-exports (`pub use foo::*;`, `export * from './foo'`) are not flagged, and any wildcard import/re-export marks all re-exports in the target module as used.
+  - **Python** and **Go** are not supported yet (silently skipped).
+  - Static AST-only: dynamic JS/TS accesses (`ns[key]`, `require()`, `import()`) and Rust macro-generated re-exports are not tracked; external downstream consumers must be protected via `entry_points`.
+  - A JS/TS namespace import (`import * as ns from './mod'`) with no detected `ns.prop` / `ns.Type` accesses conservatively marks the target module as wildcard-used.
+  - Library entry point `archlens::find_unused_reexports` uses built-in parsers and resolvers (not `AnalysisPlugins`).
 
 ## Extending the library
 

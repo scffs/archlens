@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 
-use crate::domain::algorithms::{compute_cycle_break_edges, compute_propagation_and_nccd};
+use crate::domain::algorithms::{compute_cycle_break_edges_for_scc, compute_propagation_and_nccd};
 use crate::domain::metrics::{
     ArchitectureView, ArchitectureZone, CycleGroup, DetailedFileEdge, NodeMetrics, RuleViolation,
     SdpViolation, ViewEdge, ViewSummary, round3, round4,
@@ -14,6 +14,8 @@ use crate::domain::projection::ViewProjection;
 
 const MAX_SAMPLE_FILE_EDGES: usize = 12;
 const MAX_DETAILED_FILE_EDGES: usize = 40;
+
+type SccEdgeList<'a> = Vec<(usize, usize, &'a [DetailedFileEdge])>;
 
 /// Compute Clean Architecture coupling, instability, abstractness, Main Sequence distance,
 /// Propagation Cost, ACD/NCCD, Tarjan SCC cycles + break suggestions, SDP violations, and DSM order.
@@ -320,6 +322,18 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
             .then_with(|| a.from.cmp(&b.from))
     });
 
+    // Pre-group internal edges by cycle SCC once so cycle analysis is O(E) instead of O(C * E).
+    let mut scc_internal_edges: HashMap<usize, SccEdgeList<'_>> =
+        HashMap::with_capacity(cycle_scc_ids.len());
+    for (&(u, v), details) in &agg_edges {
+        if in_cycle[u] && node_scc[u] == node_scc[v] {
+            scc_internal_edges
+                .entry(node_scc[u])
+                .or_default()
+                .push((u, v, details.as_slice()));
+        }
+    }
+
     // Build CycleGroups with minimum feedback arc set break suggestions.
     let mut cycles = Vec::with_capacity(cycle_scc_ids.len());
     for scc_idx in cycle_scc_ids {
@@ -330,23 +344,25 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
             .collect();
         members.sort();
 
-        let mut edge_count = 0usize;
+        let internal_edges = scc_internal_edges
+            .get(&scc_idx)
+            .map_or(&[][..], Vec::as_slice);
+        let edge_count = internal_edges.len();
         let mut sample_file_edges = Vec::new();
-        for ((u, v), details) in &agg_edges {
-            if node_scc[*u] == scc_idx && node_scc[*v] == scc_idx {
-                edge_count += 1;
-                if sample_file_edges.len() < MAX_SAMPLE_FILE_EDGES {
-                    for d in details {
-                        if sample_file_edges.len() >= MAX_SAMPLE_FILE_EDGES {
-                            break;
-                        }
-                        sample_file_edges.push((d.from.clone(), d.to.clone()));
-                    }
+        for &(_, _, details) in internal_edges {
+            if sample_file_edges.len() >= MAX_SAMPLE_FILE_EDGES {
+                break;
+            }
+            for d in details {
+                if sample_file_edges.len() >= MAX_SAMPLE_FILE_EDGES {
+                    break;
                 }
+                sample_file_edges.push((d.from.clone(), d.to.clone()));
             }
         }
 
-        let break_suggestions = compute_cycle_break_edges(&member_indices, &node_ids, &agg_edges);
+        let break_suggestions =
+            compute_cycle_break_edges_for_scc(&member_indices, &node_ids, internal_edges);
 
         cycles.push(CycleGroup {
             nodes: members,

@@ -32,38 +32,45 @@ pub fn analyze_git_history(
     max_commits: usize,
 ) -> Option<GitAnalysis> {
     let history = HistoryLog::read(root, lookback_days, max_commits)?;
-    let known_files: HashSet<&str> = graph.files.iter().map(|f| f.path.as_str()).collect();
-    let module_by_file: HashMap<&str, &str> = graph
+    let file_index: HashMap<&str, usize> = graph
         .files
         .iter()
-        .map(|f| (f.path.as_str(), f.module_id.as_str()))
+        .enumerate()
+        .map(|(idx, f)| (f.path.as_str(), idx))
         .collect();
 
-    let mut static_pairs: HashSet<(&str, &str)> = HashSet::with_capacity(graph.edges.len());
+    let mut static_pairs: HashSet<(usize, usize)> = HashSet::with_capacity(graph.edges.len());
+    let mut degree = vec![0usize; graph.files.len()];
     for e in &graph.edges {
-        let pair = ordered_pair(e.from.as_str(), e.to.as_str());
-        static_pairs.insert(pair);
+        let from_idx = file_index.get(e.from.as_str()).copied();
+        let to_idx = file_index.get(e.to.as_str()).copied();
+        if let Some(fi) = from_idx {
+            degree[fi] += 1;
+        }
+        if let Some(ti) = to_idx {
+            degree[ti] += 1;
+        }
+        if let (Some(fi), Some(ti)) = (from_idx, to_idx) {
+            static_pairs.insert(ordered_index_pair(fi, ti));
+        }
     }
 
-    let mut acc: HashMap<String, FileAccumulator> = HashMap::new();
-    let mut cochanges: HashMap<(String, String), usize> = HashMap::new();
+    let mut acc: HashMap<usize, FileAccumulator> = HashMap::new();
+    let mut cochanges: HashMap<(usize, usize), usize> = HashMap::new();
     let mut commits_analyzed = 0usize;
     let mut latest_ts = 0u64;
 
     let mut cur_ts = 0u64;
     let mut cur_author = String::new();
-    let mut cur_files: Vec<String> = Vec::new();
+    let mut cur_files: Vec<usize> = Vec::new();
 
-    let flush_commit = |files: &mut Vec<String>,
-                        cochanges: &mut HashMap<(String, String), usize>| {
-        files.sort();
+    let flush_commit = |files: &mut Vec<usize>, cochanges: &mut HashMap<(usize, usize), usize>| {
+        files.sort_unstable();
         files.dedup();
         if files.len() >= 2 && files.len() <= MAX_FILES_PER_COCHANGE_COMMIT {
             for i in 0..files.len() {
                 for j in (i + 1)..files.len() {
-                    *cochanges
-                        .entry((files[i].clone(), files[j].clone()))
-                        .or_insert(0) += 1;
+                    *cochanges.entry((files[i], files[j])).or_insert(0) += 1;
                 }
             }
         }
@@ -76,7 +83,8 @@ pub fn analyze_git_history(
                 flush_commit(&mut cur_files, &mut cochanges);
                 commits_analyzed += 1;
                 cur_ts = timestamp;
-                cur_author = author.trim().to_string();
+                cur_author.clear();
+                cur_author.push_str(author.trim());
                 latest_ts = latest_ts.max(timestamp);
                 continue;
             }
@@ -87,28 +95,29 @@ pub fn analyze_git_history(
             } => (path, added, deleted),
         };
 
-        if !known_files.contains(path.as_ref()) {
+        let Some(&idx) = file_index.get(path.as_ref()) else {
             continue;
-        }
-        let rel_to_root = path.into_owned();
+        };
 
-        let entry = acc
-            .entry(rel_to_root.clone())
-            .or_insert_with(|| FileAccumulator {
-                commits: 0,
-                lines_added: 0,
-                lines_deleted: 0,
-                authors: HashMap::new(),
-                last_ts: 0,
-            });
+        let entry = acc.entry(idx).or_insert_with(|| FileAccumulator {
+            commits: 0,
+            lines_added: 0,
+            lines_deleted: 0,
+            authors: HashMap::new(),
+            last_ts: 0,
+        });
         entry.commits += 1;
         entry.lines_added += added;
         entry.lines_deleted += deleted;
-        *entry.authors.entry(cur_author.clone()).or_insert(0) += 1;
+        if let Some(count) = entry.authors.get_mut(cur_author.as_str()) {
+            *count += 1;
+        } else {
+            entry.authors.insert(cur_author.clone(), 1);
+        }
         if cur_ts > entry.last_ts {
             entry.last_ts = cur_ts;
         }
-        cur_files.push(rel_to_root);
+        cur_files.push(idx);
     }
     flush_commit(&mut cur_files, &mut cochanges);
 
@@ -116,19 +125,12 @@ pub fn analyze_git_history(
         return None;
     }
 
-    // Compute per-file degree for hotspot weighting.
-    let mut degree: HashMap<&str, usize> = HashMap::new();
-    for e in &graph.edges {
-        *degree.entry(e.from.as_str()).or_insert(0) += 1;
-        *degree.entry(e.to.as_str()).or_insert(0) += 1;
-    }
-
     let mut raw_hotspots: Vec<(usize, f64)> = Vec::new();
     let mut max_raw_hotspot = 0.0_f64;
 
     for (idx, file) in graph.files.iter().enumerate() {
-        if let Some(a) = acc.get(&file.path) {
-            let deg = degree.get(file.path.as_str()).copied().unwrap_or(0);
+        if let Some(a) = acc.get(&idx) {
+            let deg = degree[idx];
             let structural = (file.loc as f64).ln_1p() * (1.0 + 0.15 * deg as f64);
             let raw = structural * (a.commits as f64).ln_1p();
             if raw > max_raw_hotspot {
@@ -153,35 +155,31 @@ pub fn analyze_git_history(
     // Build temporal couplings before mutating `graph.files`.
     let mut temporal_couplings: Vec<TemporalCoupling> = cochanges
         .into_iter()
-        .filter_map(|((file_a, file_b), shared)| {
+        .filter_map(|((idx_a, idx_b), shared)| {
             if shared < MIN_COCHANGE_COMMITS {
                 return None;
             }
-            let commits_a = acc.get(&file_a)?.commits;
-            let commits_b = acc.get(&file_b)?.commits;
+            let (idx_a, idx_b) = if graph.files[idx_a].path <= graph.files[idx_b].path {
+                (idx_a, idx_b)
+            } else {
+                (idx_b, idx_a)
+            };
+            let commits_a = acc.get(&idx_a)?.commits;
+            let commits_b = acc.get(&idx_b)?.commits;
             let strength = (2.0 * shared as f64) / (commits_a + commits_b) as f64;
             if strength < MIN_TEMPORAL_COUPLING_STRENGTH {
                 return None;
             }
-            let module_a = module_by_file
-                .get(file_a.as_str())
-                .copied()
-                .unwrap_or("")
-                .to_string();
-            let module_b = module_by_file
-                .get(file_b.as_str())
-                .copied()
-                .unwrap_or("")
-                .to_string();
-            let has_static_edge =
-                static_pairs.contains(&ordered_pair(file_a.as_str(), file_b.as_str()));
-            let cross_module = module_a != module_b;
+            let node_a = &graph.files[idx_a];
+            let node_b = &graph.files[idx_b];
+            let has_static_edge = static_pairs.contains(&ordered_index_pair(idx_a, idx_b));
+            let cross_module = node_a.module_id != node_b.module_id;
 
             Some(TemporalCoupling {
-                file_a,
-                file_b,
-                module_a,
-                module_b,
+                file_a: node_a.path.clone(),
+                file_b: node_b.path.clone(),
+                module_a: node_a.module_id.clone(),
+                module_b: node_b.module_id.clone(),
                 shared_commits: shared,
                 commits_a,
                 commits_b,
@@ -208,7 +206,7 @@ pub fn analyze_git_history(
 
     let active_files = acc.len();
     for (idx, file) in graph.files.iter_mut().enumerate() {
-        if let Some(a) = acc.get(&file.path) {
+        if let Some(a) = acc.get(&idx) {
             let (top_author, top_count) = a
                 .authors
                 .iter()
@@ -247,6 +245,6 @@ pub fn analyze_git_history(
     })
 }
 
-fn ordered_pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
+fn ordered_index_pair(a: usize, b: usize) -> (usize, usize) {
     if a <= b { (a, b) } else { (b, a) }
 }

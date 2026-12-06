@@ -160,3 +160,88 @@ fn rule_threshold_reports_the_first_ten_and_counts_only_the_remainder() {
         "...and 2 more architecture rule violation(s)"
     );
 }
+
+#[test]
+fn cycle_threshold_truncates_preview_to_three_and_distance_ignores_isolated_nodes() {
+    let temp = TempDir::new().expect("tempdir");
+    for idx in 1..=4 {
+        fs::write(
+            temp.path().join(format!("c{idx}_a.ts")),
+            format!("import './c{idx}_b'; export class A{idx} {{}}"),
+        )
+        .expect("write cycle A");
+        fs::write(
+            temp.path().join(format!("c{idx}_b.ts")),
+            format!("import './c{idx}_a'; export class B{idx} {{}}"),
+        )
+        .expect("write cycle B");
+    }
+    fs::write(temp.path().join("isolated.ts"), "export class Isolated {}")
+        .expect("write isolated file");
+
+    let mut config = AnalysisConfig::new(temp.path());
+    config.git.enabled = false;
+    let view = analyze(&config)
+        .expect("analyze fixture")
+        .views
+        .into_iter()
+        .find(|view| view.id == "files")
+        .expect("files view");
+    assert_eq!(view.cycles.len(), 4);
+    assert!(
+        view.nodes
+            .iter()
+            .find(|n| n.id == "isolated.ts")
+            .expect("isolated node")
+            .distance
+            .is_none()
+    );
+
+    // Disabled cycle gate reports nothing.
+    assert!(evaluate_thresholds(&view, &ThresholdConfig::default(), &[]).is_empty());
+
+    // Enabled cycle gate reports all 4 cycles in count, but previews at most 3.
+    let cycle_violations = evaluate_thresholds(
+        &view,
+        &ThresholdConfig {
+            fail_on_cycles: true,
+            ..ThresholdConfig::default()
+        },
+        &[],
+    );
+    assert_eq!(cycle_violations.len(), 1);
+    assert_eq!(cycle_violations[0].rule, "fail_on_cycles");
+    assert!(
+        cycle_violations[0]
+            .message
+            .starts_with("found 4 dependency cycle(s) in 'files': "),
+        "{}",
+        cycle_violations[0].message
+    );
+    let preview = cycle_violations[0]
+        .message
+        .split_once(": ")
+        .expect("preview separator")
+        .1;
+    assert_eq!(
+        preview.split("; ").count(),
+        3,
+        "expected preview capped at 3 cycles: {preview}"
+    );
+
+    // Nodes with `distance == None` (isolated) must not trigger `max_distance: Some(0.0)`.
+    let distance_violations = evaluate_thresholds(
+        &view,
+        &ThresholdConfig {
+            max_distance: Some(0.0),
+            ..ThresholdConfig::default()
+        },
+        &[],
+    );
+    assert!(
+        !distance_violations
+            .iter()
+            .any(|v| v.message.contains("isolated.ts")),
+        "isolated node should not fail max_distance: {distance_violations:?}"
+    );
+}

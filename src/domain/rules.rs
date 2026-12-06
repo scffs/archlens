@@ -66,13 +66,8 @@ pub fn evaluate_architecture_rules(
         let from_module = module_by_file
             .get(edge.from.as_str())
             .copied()
-            .unwrap_or("")
-            .to_string();
-        let to_module = module_by_file
-            .get(edge.to.as_str())
-            .copied()
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
+        let to_module = module_by_file.get(edge.to.as_str()).copied().unwrap_or("");
 
         // 1. Evaluate ordered layers (index 0 = top-most; lower index may depend on higher index, never reverse).
         if !compiled_layers.is_empty() {
@@ -94,8 +89,8 @@ pub fn evaluate_architecture_rules(
                     kind: "layer".to_string(),
                     from_file: edge.from.clone(),
                     to_file: edge.to.clone(),
-                    from_module: from_module.clone(),
-                    to_module: to_module.clone(),
+                    from_module: from_module.to_string(),
+                    to_module: to_module.to_string(),
                     line: edge.line,
                     symbols: edge.symbols.clone(),
                     message: format!("lower layer '{fl}' must not depend on upper layer '{tl}'"),
@@ -145,8 +140,8 @@ pub fn evaluate_architecture_rules(
                     kind: kind_str.to_string(),
                     from_file: edge.from.clone(),
                     to_file: edge.to.clone(),
-                    from_module: from_module.clone(),
-                    to_module: to_module.clone(),
+                    from_module: from_module.to_string(),
+                    to_module: to_module.to_string(),
                     line: edge.line,
                     symbols: edge.symbols.clone(),
                     message: rule.reason.clone().unwrap_or(default_msg),

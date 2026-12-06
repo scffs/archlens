@@ -42,10 +42,10 @@ pub(crate) fn scan_repository_with(
             continue;
         };
 
-        let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
+        let path = entry.path();
 
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
@@ -80,45 +80,79 @@ pub(crate) fn scan_repository_with(
 
 /// Heuristic check for dedicated test files and test directories across supported languages.
 fn is_test_path(rel_path: &str) -> bool {
-    let lower = rel_path.to_ascii_lowercase();
-    let segments: Vec<&str> = lower.split('/').collect();
+    let (dir, file_name) = match rel_path.rsplit_once('/') {
+        Some((dir, file_name)) => (Some(dir), file_name),
+        None => (None, rel_path),
+    };
 
-    for &seg in &segments[..segments.len().saturating_sub(1)] {
-        if matches!(
-            seg,
-            "tests"
-                | "test"
-                | "__tests__"
-                | "__mocks__"
-                | "e2e"
-                | "fixtures"
-                | "benches"
-                | "loadtests"
-                | "storybook"
-        ) {
-            return true;
-        }
+    if let Some(dir) = dir
+        && dir.split('/').any(is_test_dir_segment)
+    {
+        return true;
     }
 
-    let file_name = segments.last().copied().unwrap_or("");
-    file_name.ends_with("_tests.rs")
-        || file_name.ends_with("_test.rs")
-        || file_name == "tests.rs"
-        || file_name == "test_support.rs"
-        || file_name == "test_utils.rs"
-        || file_name.ends_with(".test.ts")
-        || file_name.ends_with(".test.tsx")
-        || file_name.ends_with(".test.js")
-        || file_name.ends_with(".test.jsx")
-        || file_name.ends_with(".spec.ts")
-        || file_name.ends_with(".spec.tsx")
-        || file_name.ends_with(".spec.js")
-        || file_name.ends_with(".spec.jsx")
-        || file_name.ends_with(".stories.ts")
-        || file_name.ends_with(".stories.tsx")
-        || file_name.ends_with(".stories.js")
-        || file_name.ends_with("_test.go")
-        || file_name.ends_with("_test.py")
-        || file_name.starts_with("test_")
-        || file_name == "conftest.py"
+    is_test_file_name(file_name)
+}
+
+fn is_test_dir_segment(seg: &str) -> bool {
+    [
+        "tests",
+        "test",
+        "__tests__",
+        "__mocks__",
+        "e2e",
+        "fixtures",
+        "benches",
+        "loadtests",
+        "storybook",
+    ]
+    .iter()
+    .any(|&candidate| seg.eq_ignore_ascii_case(candidate))
+}
+
+fn is_test_file_name(file_name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "tests.rs",
+        "test_support.rs",
+        "test_utils.rs",
+        "conftest.py",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "_tests.rs",
+        "_test.rs",
+        ".test.ts",
+        ".test.tsx",
+        ".test.js",
+        ".test.jsx",
+        ".spec.ts",
+        ".spec.tsx",
+        ".spec.js",
+        ".spec.jsx",
+        ".stories.ts",
+        ".stories.tsx",
+        ".stories.js",
+        "_test.go",
+        "_test.py",
+    ];
+
+    EXACT
+        .iter()
+        .any(|&candidate| file_name.eq_ignore_ascii_case(candidate))
+        || starts_with_ignore_ascii_case(file_name, "test_")
+        || SUFFIXES
+            .iter()
+            .any(|&suffix| ends_with_ignore_ascii_case(file_name, suffix))
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
+    let Some(start) = text.len().checked_sub(suffix.len()) else {
+        return false;
+    };
+    text.is_char_boundary(start) && text[start..].eq_ignore_ascii_case(suffix)
 }

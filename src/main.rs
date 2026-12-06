@@ -12,6 +12,7 @@ use archlens::domain::model::Language;
 use archlens::report::html::write_html_report;
 use archlens::report::json::{load_report_json, write_json_report};
 use archlens::report::terminal::{render_diff_summary, render_terminal_summary};
+use archlens::{find_unused_reexports, render_unused_reexports_terminal};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,6 +42,8 @@ enum Commands {
         #[arg(long)]
         fail_on_regression: bool,
     },
+    /// Find named re-exports (`pub use` in Rust, `export { ... } from` / `export * as ... from` in JS/TS/Vue) unused across the workspace.
+    UnusedReexports(Box<UnusedReexportsArgs>),
     /// Write a starter `archlens.toml` configuration file in the target directory.
     Init {
         /// Target directory (defaults to current directory).
@@ -159,6 +162,41 @@ struct AnalyzeArgs {
     quiet: bool,
 }
 
+#[derive(Debug, Args)]
+struct UnusedReexportsArgs {
+    /// Path to repository or subdirectory to scan.
+    #[arg(default_value = ".")]
+    path: PathBuf,
+
+    /// Optional path to `archlens.toml` config file.
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+
+    /// Restrict scan to specific languages (comma-separated or repeated; Rust, TS, JS, and Vue are analyzed).
+    #[arg(long = "lang", value_delimiter = ',')]
+    languages: Vec<CliLanguage>,
+
+    /// Extra glob patterns to exclude from scanning (skipped for both reporting and usage lookup).
+    #[arg(long = "exclude")]
+    excludes: Vec<String>,
+
+    /// Glob patterns for public API entry-point files whose re-exports are not flagged (still scanned for usages).
+    #[arg(long = "entry-point")]
+    entry_points: Vec<String>,
+
+    /// Glob patterns for files ignored when reporting unused re-exports (still scanned for usages).
+    #[arg(long = "ignore")]
+    ignore: Vec<String>,
+
+    /// Print JSON report to stdout.
+    #[arg(long)]
+    json: bool,
+
+    /// Exit with code 1 if any unused re-exports are found.
+    #[arg(long)]
+    fail_on_unused: bool,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -174,6 +212,7 @@ fn run(cli: Cli) -> archlens::Result<ExitCode> {
     match cli.command {
         Commands::Init { path } => run_init(&path),
         Commands::Analyze(args) => run_analyze(*args),
+        Commands::UnusedReexports(args) => run_unused_reexports(*args),
         Commands::Diff {
             baseline,
             current,
@@ -181,6 +220,56 @@ fn run(cli: Cli) -> archlens::Result<ExitCode> {
             fail_on_regression,
         } => run_diff(&baseline, &current, view.as_deref(), fail_on_regression),
     }
+}
+
+fn load_config(
+    config_path: Option<&Path>,
+    root: &Path,
+    languages: Vec<CliLanguage>,
+    excludes: Vec<String>,
+) -> archlens::Result<AnalysisConfig> {
+    let mut cfg = match config_path {
+        Some(cfg_path) => AnalysisConfig::from_toml_file(cfg_path, root)?,
+        None => AnalysisConfig::load_or_default(root)?,
+    };
+
+    if !languages.is_empty() {
+        cfg.languages = languages.into_iter().map(Language::from).collect();
+    }
+    if !excludes.is_empty() {
+        cfg.exclude.extend(excludes);
+    }
+    Ok(cfg)
+}
+
+fn run_unused_reexports(args: UnusedReexportsArgs) -> archlens::Result<ExitCode> {
+    let mut cfg = load_config(
+        args.config.as_deref(),
+        &args.path,
+        args.languages,
+        args.excludes,
+    )?;
+
+    if !args.entry_points.is_empty() {
+        cfg.unused_reexports.entry_points.extend(args.entry_points);
+    }
+    if !args.ignore.is_empty() {
+        cfg.unused_reexports.ignore.extend(args.ignore);
+    }
+
+    let report = find_unused_reexports(&cfg)?;
+    if args.json {
+        let json = serde_json::to_string_pretty(&report)?;
+        println!("{json}");
+    } else {
+        print!("{}", render_unused_reexports_terminal(&report));
+    }
+
+    if args.fail_on_unused && !report.unused.is_empty() {
+        return Ok(ExitCode::from(1));
+    }
+
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_diff(
@@ -252,6 +341,11 @@ fail_on_rule_violations = false
 # max_sdp_violations = 5
 # max_zone_of_pain = 2
 # max_propagation_cost = 0.50
+
+# Optional: configure `archlens unused-reexports` (matched files are still scanned for usages)
+# [unused_reexports]
+# entry_points = ["src/lib.rs", "packages/*/src/index.ts"]
+# ignore = ["**/fixtures/**"]
 "#;
     match File::create_new(&target) {
         Ok(mut file) => file.write_all(starter.as_bytes()),
@@ -272,17 +366,13 @@ fail_on_rule_violations = false
 }
 
 fn run_analyze(args: AnalyzeArgs) -> archlens::Result<ExitCode> {
-    let mut cfg = match &args.config {
-        Some(cfg_path) => AnalysisConfig::from_toml_file(cfg_path, &args.path)?,
-        None => AnalysisConfig::load_or_default(&args.path)?,
-    };
+    let mut cfg = load_config(
+        args.config.as_deref(),
+        &args.path,
+        args.languages,
+        args.excludes,
+    )?;
 
-    if !args.languages.is_empty() {
-        cfg.languages = args.languages.into_iter().map(Language::from).collect();
-    }
-    if !args.excludes.is_empty() {
-        cfg.exclude.extend(args.excludes);
-    }
     if args.include_tests {
         cfg.include_tests = true;
     }

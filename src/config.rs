@@ -70,6 +70,22 @@ impl Default for GitConfig {
     }
 }
 
+/// Optional configuration for workspace-wide unused re-export detection.
+///
+/// Glob patterns are matched against repository-relative POSIX paths. Unlike
+/// [`AnalysisConfig::exclude`], files matching `entry_points` or `ignore` are still
+/// scanned for usages of other re-exports — only reporting of their own re-exports is skipped.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnusedReexportsConfig {
+    /// Glob patterns for files whose re-exports are external public API entry points
+    /// (exempt from reporting, still scanned as callers).
+    pub entry_points: Vec<String>,
+    /// Glob patterns for files excluded from unused re-export reporting
+    /// (exempt from reporting, still scanned as callers).
+    pub ignore: Vec<String>,
+}
+
 /// Optional CI quality-gate thresholds evaluated against a chosen architecture view.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThresholdConfig {
@@ -101,6 +117,7 @@ pub struct AnalysisConfig {
     /// Extra glob patterns to exclude from scanning (e.g. `**/generated/**`, `**/*.spec.ts`).
     pub exclude: Vec<String>,
     /// Include test files (by default test directories, suffixes, and `#[cfg(test)]` modules are excluded).
+    /// Note: [`crate::find_unused_reexports`] always includes tests for usage resolution regardless of this setting.
     pub include_tests: bool,
     /// Include structural Rust `mod foo;` declarations as dependency edges.
     pub include_mod_decls: bool,
@@ -120,6 +137,8 @@ pub struct AnalysisConfig {
     pub git: GitConfig,
     /// Threshold checks for CI gating.
     pub thresholds: ThresholdConfig,
+    /// Configuration for `archlens unused-reexports` and [`crate::find_unused_reexports`].
+    pub unused_reexports: UnusedReexportsConfig,
 }
 
 impl Default for AnalysisConfig {
@@ -158,6 +177,7 @@ impl Default for AnalysisConfig {
             folder_depths: vec![1, 2, 3],
             git: GitConfig::default(),
             thresholds: ThresholdConfig::default(),
+            unused_reexports: UnusedReexportsConfig::default(),
         }
     }
 }

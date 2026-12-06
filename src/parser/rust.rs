@@ -47,11 +47,9 @@ impl LanguageParser for RustParser {
 
 fn walk_items(container: Node<'_>, source: &str, state: &mut RustWalkState) {
     let mut cursor = container.walk();
-    let children: Vec<Node<'_>> = container.children(&mut cursor).collect();
-
     let mut pending_cfg_test = false;
 
-    for child in children {
+    for child in container.children(&mut cursor) {
         let kind = child.kind();
 
         if kind == "attribute_item" {
@@ -296,8 +294,10 @@ fn collect_use_declaration(node: Node<'_>, source: &str, imports: &mut Vec<RawIm
         expand_use_tree(arg, source, &[], &mut expanded);
         for spec in expanded {
             if !spec.is_empty() {
-                let segs: Vec<String> = spec.split("::").map(ToString::to_string).collect();
-                let symbols = extract_symbol_hint(&segs);
+                let symbols = spec
+                    .rsplit("::")
+                    .next()
+                    .map_or_else(Vec::new, symbol_hint_from_last);
                 imports.push(RawImport {
                     specifier: spec,
                     kind: import_kind,
@@ -310,13 +310,15 @@ fn collect_use_declaration(node: Node<'_>, source: &str, imports: &mut Vec<RawIm
 }
 
 fn extract_symbol_hint(segs: &[String]) -> Vec<String> {
-    let Some(last) = segs.last() else {
-        return Vec::new();
-    };
-    if matches!(last.as_str(), "self" | "super" | "crate" | "*") || last.is_empty() {
+    segs.last()
+        .map_or_else(Vec::new, |last| symbol_hint_from_last(last))
+}
+
+fn symbol_hint_from_last(last: &str) -> Vec<String> {
+    if matches!(last, "self" | "super" | "crate" | "*") || last.is_empty() {
         return Vec::new();
     }
-    vec![last.clone()]
+    vec![last.to_string()]
 }
 
 fn expand_use_tree(node: Node<'_>, source: &str, prefix: &[String], out: &mut Vec<String>) {
@@ -371,7 +373,7 @@ fn expand_use_tree(node: Node<'_>, source: &str, prefix: &[String], out: &mut Ve
     }
 }
 
-fn collect_path_segments(node: Node<'_>, source: &str, out: &mut Vec<String>) {
+pub(crate) fn collect_path_segments(node: Node<'_>, source: &str, out: &mut Vec<String>) {
     match node.kind() {
         "identifier" | "crate" | "super" | "self" | "type_identifier" => {
             let seg = node_text(node, source).trim();
@@ -391,7 +393,7 @@ fn collect_path_segments(node: Node<'_>, source: &str, out: &mut Vec<String>) {
     }
 }
 
-fn is_rust_path_candidate(first: &str) -> bool {
+pub(crate) fn is_rust_path_candidate(first: &str) -> bool {
     if matches!(first, "crate" | "super" | "self") {
         return true;
     }
@@ -405,8 +407,11 @@ fn is_rust_path_candidate(first: &str) -> bool {
         .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
 }
 
-fn is_cfg_test_attr(node: Node<'_>, source: &str) -> bool {
+pub(crate) fn is_cfg_test_attr(node: Node<'_>, source: &str) -> bool {
     let text = node_text(node, source);
+    if !text.contains("cfg") {
+        return false;
+    }
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     compact.contains("cfg(test)")
 }

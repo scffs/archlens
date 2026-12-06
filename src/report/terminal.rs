@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use crate::domain::metrics::{AnalysisReport, ArchitectureView, ArchitectureZone, BaselineDiff};
+use crate::unused_reexports::UnusedReexportsReport;
 
 /// Render a concise, readable Clean Architecture summary for terminal output.
 pub fn render_terminal_summary(report: &AnalysisReport, view_id: Option<&str>) -> String {
@@ -294,4 +295,41 @@ fn truncate(s: &str, max_chars: usize) -> String {
     let keep = max_chars.saturating_sub(1);
     let tail: String = chars[chars.len() - keep..].iter().collect();
     format!("…{tail}")
+}
+
+/// Render a human-readable terminal report of unused re-exports.
+pub fn render_unused_reexports_terminal(report: &UnusedReexportsReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Unused Re-exports ({} scanned files, {} re-exports checked)",
+        report.files_scanned, report.reexports_checked
+    );
+
+    if report.unused.is_empty() {
+        let _ = writeln!(out, "  PASS: no unused re-exports found.");
+        return out;
+    }
+
+    for item in &report.unused {
+        if item.module_path.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {}:{}  {}  (from {})",
+                item.file, item.line, item.symbol, item.specifier
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  {}:{}  {}::{}  (from {})",
+                item.file,
+                item.line,
+                item.module_path.join("::"),
+                item.symbol,
+                item.specifier
+            );
+        }
+    }
+    let _ = writeln!(out, "\nFound {} unused re-export(s).", report.unused.len());
+    out
 }

@@ -10,7 +10,7 @@ use archlens::domain::metrics::ArchitectureZone;
 use archlens::domain::model::ImportKind;
 use archlens::report::html::render_html_report;
 use archlens::report::json::to_json_string;
-use archlens::{Language, analyze, parser};
+use archlens::{Language, analyze};
 use tempfile::TempDir;
 
 fn write_fixture(root: &Path, rel: &str, content: &str) {
@@ -560,25 +560,17 @@ class Service:
 
 #[test]
 fn html_escapes_script_closing_sequences() {
-    let parsed = parser::parse_source(
-        "src/app.ts",
-        "export interface Foo { x: number; }\n",
-        archlens::Language::TypeScript,
-        false,
-    )
-    .expect("parse");
-    assert_eq!(parsed.symbols.abstract_declarations, 1);
-
     let tmp = TempDir::new().expect("tempdir");
     write_fixture(tmp.path(), "src/a.ts", "export function hello() {}\n");
     let mut cfg = AnalysisConfig::new(tmp.path());
     cfg.git.enabled = false;
     let mut report = analyze(&cfg).expect("analyze");
-    report.project_name = "bad</script><script>alert(1)".to_string();
+    report.project_name = "bad</script><!--<script>alert(1)".to_string();
 
     let html = render_html_report(&report).expect("html");
     assert!(!html.contains("bad</script>"));
-    assert!(html.contains("bad<\\/script>"));
+    assert!(!html.contains("<!--<script>"));
+    assert!(html.contains(r"bad\u003c/script>\u003c!--\u003cscript>alert(1)"));
 }
 
 #[test]

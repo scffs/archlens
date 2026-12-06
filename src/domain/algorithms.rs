@@ -73,6 +73,14 @@ fn balanced_binary_tree_ccd(n: usize) -> f64 {
     ccd
 }
 
+struct SccInternalEdge<'a> {
+    lu: usize,
+    lv: usize,
+    gu: usize,
+    gv: usize,
+    details: &'a [DetailedFileEdge],
+}
+
 /// Compute a minimal-weight set of edges whose removal breaks every cycle inside an SCC.
 ///
 /// Prefers removing edges with the smallest file-edge weight (and non-DIP penalty tie-breaking)
@@ -91,36 +99,82 @@ pub fn compute_cycle_break_edges(
         .enumerate()
         .map(|(li, &global)| (global, li))
         .collect();
-    let k = scc_members.len();
 
-    let mut internal: Vec<(usize, usize, usize, usize)> = Vec::new();
-    for &(u, v) in agg_edges.keys() {
+    let mut internal: Vec<SccInternalEdge<'_>> = Vec::new();
+    for (&(u, v), details) in agg_edges {
         if let (Some(&lu), Some(&lv)) = (local_idx.get(&u), local_idx.get(&v))
             && lu != lv
         {
-            internal.push((lu, lv, u, v));
+            internal.push(SccInternalEdge {
+                lu,
+                lv,
+                gu: u,
+                gv: v,
+                details: details.as_slice(),
+            });
         }
     }
 
+    compute_cycle_break_edges_inner(scc_members.len(), node_ids, &internal)
+}
+
+pub(crate) fn compute_cycle_break_edges_for_scc(
+    scc_members: &[usize],
+    node_ids: &[String],
+    scc_edges: &[(usize, usize, &[DetailedFileEdge])],
+) -> Vec<CycleBreakEdge> {
+    if scc_members.len() < 2 {
+        return Vec::new();
+    }
+
+    let local_idx: HashMap<usize, usize> = scc_members
+        .iter()
+        .enumerate()
+        .map(|(li, &global)| (global, li))
+        .collect();
+
+    let mut internal = Vec::with_capacity(scc_edges.len());
+    for &(u, v, details) in scc_edges {
+        if let (Some(&lu), Some(&lv)) = (local_idx.get(&u), local_idx.get(&v))
+            && lu != lv
+        {
+            internal.push(SccInternalEdge {
+                lu,
+                lv,
+                gu: u,
+                gv: v,
+                details,
+            });
+        }
+    }
+
+    compute_cycle_break_edges_inner(scc_members.len(), node_ids, &internal)
+}
+
+fn compute_cycle_break_edges_inner(
+    k: usize,
+    node_ids: &[String],
+    internal: &[SccInternalEdge<'_>],
+) -> Vec<CycleBreakEdge> {
     // Sort candidate edges from cheapest to cut -> most expensive to cut.
     let mut active: Vec<bool> = vec![true; internal.len()];
     let mut removed_indices: Vec<usize> = Vec::new();
 
     // Iteratively remove the cheapest edge that still lies inside a non-trivial SCC.
     loop {
-        let scc_of = local_scc_map(k, &internal, &active);
+        let scc_of = local_scc_map(k, internal, &active);
         let mut scc_sizes = vec![0usize; k];
         for &cid in &scc_of {
             scc_sizes[cid] += 1;
         }
 
         let mut best_edge: Option<(usize, usize)> = None;
-        for (ei, &(lu, lv, gu, gv)) in internal.iter().enumerate() {
+        for (ei, edge) in internal.iter().enumerate() {
             if !active[ei] {
                 continue;
             }
-            if scc_of[lu] == scc_of[lv] && scc_sizes[scc_of[lu]] >= 2 {
-                let weight = agg_edges.get(&(gu, gv)).map_or(1, Vec::len);
+            if scc_of[edge.lu] == scc_of[edge.lv] && scc_sizes[scc_of[edge.lu]] >= 2 {
+                let weight = edge.details.len();
                 let replace = match best_edge {
                     None => true,
                     Some((_, best_w)) => weight < best_w,
@@ -141,37 +195,41 @@ pub fn compute_cycle_break_edges(
     }
 
     // Prune any removed edge that is no longer needed (keep set minimal, checking heaviest first).
-    removed_indices.sort_by(|&a, &b| {
-        let wa = agg_edges
-            .get(&(internal[a].2, internal[a].3))
-            .map_or(1, Vec::len);
-        let wb = agg_edges
-            .get(&(internal[b].2, internal[b].3))
-            .map_or(1, Vec::len);
-        wb.cmp(&wa)
-    });
+    removed_indices.sort_by(|&a, &b| internal[b].details.len().cmp(&internal[a].details.len()));
+
+    // The remaining active edges form a DAG; re-adding `(lu, lv)` creates a cycle iff `lu` is
+    // reachable from `lv` in the current DAG.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); k];
+    for (ei, edge) in internal.iter().enumerate() {
+        if active[ei] {
+            adj[edge.lu].push(edge.lv);
+        }
+    }
+    let mut visited = vec![0usize; k];
+    let mut queue = VecDeque::with_capacity(k);
+    let mut stamp = 0usize;
 
     let mut minimal_removed = Vec::new();
     for ei in removed_indices {
-        active[ei] = true;
-        if is_local_dag(k, &internal, &active) {
+        let edge = &internal[ei];
+        stamp += 1;
+        if is_reachable(&adj, edge.lv, edge.lu, &mut visited, &mut queue, stamp) {
+            minimal_removed.push(ei);
+        } else {
             // Re-adding did not reintroduce a cycle — this cut was redundant.
-            continue;
+            adj[edge.lu].push(edge.lv);
         }
-        active[ei] = false;
-        minimal_removed.push(ei);
     }
 
     let mut suggestions: Vec<CycleBreakEdge> = minimal_removed
         .into_iter()
         .map(|ei| {
-            let (_, _, gu, gv) = internal[ei];
-            let details = agg_edges.get(&(gu, gv)).cloned().unwrap_or_default();
+            let edge = &internal[ei];
             CycleBreakEdge {
-                from: node_ids[gu].clone(),
-                to: node_ids[gv].clone(),
-                weight: details.len(),
-                file_edges: details.into_iter().take(10).collect(),
+                from: node_ids[edge.gu].clone(),
+                to: node_ids[edge.gv].clone(),
+                weight: edge.details.len(),
+                file_edges: edge.details.iter().take(10).cloned().collect(),
             }
         })
         .collect();
@@ -185,16 +243,12 @@ pub fn compute_cycle_break_edges(
     suggestions
 }
 
-fn local_scc_map(
-    k: usize,
-    internal: &[(usize, usize, usize, usize)],
-    active: &[bool],
-) -> Vec<usize> {
+fn local_scc_map(k: usize, internal: &[SccInternalEdge<'_>], active: &[bool]) -> Vec<usize> {
     let mut g = DiGraph::<usize, ()>::with_capacity(k, internal.len());
     let nodes: Vec<NodeIndex> = (0..k).map(|i| g.add_node(i)).collect();
-    for (ei, &(u, v, _, _)) in internal.iter().enumerate() {
+    for (ei, edge) in internal.iter().enumerate() {
         if active[ei] {
-            g.add_edge(nodes[u], nodes[v], ());
+            g.add_edge(nodes[edge.lu], nodes[edge.lv], ());
         }
     }
     let sccs = tarjan_scc(&g);
@@ -207,15 +261,29 @@ fn local_scc_map(
     map
 }
 
-fn is_local_dag(k: usize, internal: &[(usize, usize, usize, usize)], active: &[bool]) -> bool {
-    let mut g = DiGraph::<usize, ()>::with_capacity(k, internal.len());
-    let nodes: Vec<NodeIndex> = (0..k).map(|i| g.add_node(i)).collect();
-    for (ei, &(u, v, _, _)) in internal.iter().enumerate() {
-        if active[ei] {
-            g.add_edge(nodes[u], nodes[v], ());
+fn is_reachable(
+    adj: &[Vec<usize>],
+    start: usize,
+    target: usize,
+    visited: &mut [usize],
+    queue: &mut VecDeque<usize>,
+    stamp: usize,
+) -> bool {
+    queue.clear();
+    visited[start] = stamp;
+    queue.push_back(start);
+    while let Some(cur) = queue.pop_front() {
+        if cur == target {
+            return true;
+        }
+        for &next in &adj[cur] {
+            if visited[next] != stamp {
+                visited[next] = stamp;
+                queue.push_back(next);
+            }
         }
     }
-    tarjan_scc(&g).iter().all(|c| c.len() == 1)
+    false
 }
 
 /// Run Louvain modularity clustering on the undirected file coupling graph and detect
@@ -263,6 +331,8 @@ pub fn detect_louvain_and_misplaced(
     let mut sigma_tot: Vec<f64> = deg.clone();
 
     if two_m > 0.0 {
+        let mut neigh_weights: HashMap<usize, f64> = HashMap::new();
+        let mut candidates: Vec<(usize, f64)> = Vec::new();
         for _pass in 0..18 {
             let mut moved = false;
             for i in 0..n {
@@ -273,7 +343,7 @@ pub fn detect_louvain_and_misplaced(
                 let ki = deg[i];
                 sigma_tot[cur_c] -= ki;
 
-                let mut neigh_weights: HashMap<usize, f64> = HashMap::new();
+                neigh_weights.clear();
                 for (&nb, &w) in &adj[i] {
                     *neigh_weights.entry(comm[nb]).or_insert(0.0) += w;
                 }
@@ -284,10 +354,11 @@ pub fn detect_louvain_and_misplaced(
                 let cur_score = k_i_in_cur - (sigma_tot[cur_c] * ki) / two_m;
 
                 // Deterministic tie-breaking by community ID.
-                let mut candidates: Vec<(usize, f64)> = neigh_weights.into_iter().collect();
+                candidates.clear();
+                candidates.extend(neigh_weights.drain());
                 candidates.sort_by_key(|&(c, _)| c);
 
-                for (cand_c, k_i_in) in candidates {
+                for &(cand_c, k_i_in) in &candidates {
                     if cand_c == cur_c {
                         continue;
                     }
