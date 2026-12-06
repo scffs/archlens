@@ -137,6 +137,9 @@ fn walk_items(container: Node<'_>, source: &str, state: &mut RustWalkState) {
                 }
                 collect_body_references(child, source, &mut state.imports);
             }
+            "const_item" | "static_item" => {
+                collect_body_references(child, source, &mut state.imports);
+            }
             "impl_item" => {
                 handle_impl_item(child, source, state);
             }
@@ -408,10 +411,35 @@ pub(crate) fn is_rust_path_candidate(first: &str) -> bool {
 }
 
 pub(crate) fn is_cfg_test_attr(node: Node<'_>, source: &str) -> bool {
-    let text = node_text(node, source);
-    if !text.contains("cfg") {
+    let Some(attr) = node.named_child(0) else {
         return false;
+    };
+    let Some(name) = attr.named_child(0) else {
+        return false;
+    };
+    let Some(args) = attr.child_by_field_name("arguments") else {
+        return false;
+    };
+    node_text(name, source) == "cfg" && cfg_token_tree_contains_test(args, source)
+}
+
+fn cfg_token_tree_contains_test(tree: Node<'_>, source: &str) -> bool {
+    let mut cursor = tree.walk();
+    let mut children = tree.named_children(&mut cursor).peekable();
+    while let Some(child) = children.next() {
+        if child.kind() == "identifier" {
+            match node_text(child, source) {
+                "test" => return true,
+                "all" | "any" => {
+                    if let Some(sub) = children.next()
+                        && cfg_token_tree_contains_test(sub, source)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
-    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains("cfg(test)")
+    false
 }

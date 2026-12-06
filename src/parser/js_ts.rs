@@ -172,49 +172,163 @@ pub(crate) struct ScriptBlock {
 
 pub(crate) fn extract_vue_script_blocks(source: &str) -> Vec<ScriptBlock> {
     let mut blocks = Vec::new();
-    let lower = source.to_ascii_lowercase();
-    let mut search_pos = 0;
+    let mut rest = source;
 
-    while let Some(rel_start) = lower[search_pos..].find("<script") {
-        let tag_start = search_pos + rel_start;
-        let after_tag_name = tag_start + "<script".len();
-        if let Some(next_ch) = lower[after_tag_name..].chars().next()
-            && !next_ch.is_whitespace()
-            && next_ch != '>'
-        {
-            search_pos = after_tag_name;
+    while let Some((_, after_lt)) = rest.split_once('<') {
+        if let Some(after_comment) = after_lt.strip_prefix("!--") {
+            let Some((_, after_end)) = after_comment.split_once("-->") else {
+                break;
+            };
+            rest = after_end;
             continue;
         }
 
-        let Some(rel_tag_end) = lower[tag_start..].find('>') else {
+        let Some((tag_name, after_name)) = after_lt.split_at_checked("script".len()) else {
+            rest = after_lt;
+            continue;
+        };
+        if !tag_name.eq_ignore_ascii_case("script")
+            || !matches!(
+                after_name.as_bytes().first(),
+                None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+            )
+        {
+            rest = after_lt;
+            continue;
+        }
+
+        let Some((attrs, after_open)) = split_open_tag(after_name) else {
             break;
         };
-        let open_tag_end = tag_start + rel_tag_end;
-        let open_tag = &lower[tag_start..=open_tag_end];
+        if attrs.trim_end().ends_with('/') {
+            rest = after_open;
+            continue;
+        }
 
-        let Some(rel_close) = lower[open_tag_end + 1..].find("</script") else {
+        let Some((content, after_close)) = split_script_body(after_open).or_else(|| {
+            after_open.char_indices().find_map(|(idx, _)| {
+                strip_close_script(&after_open[idx..]).map(|after| (&after_open[..idx], after))
+            })
+        }) else {
             break;
         };
-        let content_start = open_tag_end + 1;
-        let content_end = content_start + rel_close;
 
-        let lang = detect_script_lang(open_tag);
+        let content_start = source.len() - after_open.len();
         let start_line_offset = source[..content_start]
             .bytes()
             .filter(|&b| b == b'\n')
             .count();
-        let content = source[content_start..content_end].to_string();
 
         blocks.push(ScriptBlock {
-            lang,
-            content,
+            lang: detect_script_lang(&attrs.to_ascii_lowercase()),
+            content: content.to_string(),
             start_line_offset,
         });
 
-        search_pos = content_end + "</script".len();
+        rest = after_close;
     }
 
     blocks
+}
+
+fn split_open_tag(s: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    for (idx, ch) in s.char_indices() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '>') => return s[idx..].strip_prefix('>').map(|after| (&s[..idx], after)),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_close_script(s: &str) -> Option<&str> {
+    let (head, tail) = s.split_at_checked("</script".len())?;
+    if !head.eq_ignore_ascii_case("</script") {
+        return None;
+    }
+    match tail.as_bytes().first() {
+        None | Some(b'>' | b' ' | b'\t' | b'\n' | b'\r') => {
+            Some(tail.split_once('>').map_or(tail, |(_, after)| after))
+        }
+        _ => None,
+    }
+}
+
+fn split_script_body(s: &str) -> Option<(&str, &str)> {
+    let mut rest = s;
+    let mut brace_stack: Vec<bool> = Vec::new();
+    let mut in_template = false;
+
+    while !rest.is_empty() {
+        if in_template {
+            if let Some(after) = rest.strip_prefix('\\') {
+                let mut chars = after.chars();
+                chars.next();
+                rest = chars.as_str();
+            } else if let Some(after) = rest.strip_prefix('`') {
+                in_template = false;
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("${") {
+                brace_stack.push(true);
+                in_template = false;
+                rest = after;
+            } else {
+                let mut chars = rest.chars();
+                chars.next();
+                rest = chars.as_str();
+            }
+            continue;
+        }
+
+        if let Some(after_close) = strip_close_script(rest) {
+            return Some((&s[..s.len() - rest.len()], after_close));
+        }
+
+        if let Some(after) = rest.strip_prefix("//") {
+            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, tail)| tail);
+        } else if let Some(after) = rest.strip_prefix('"') {
+            rest = skip_quoted(after, '"');
+        } else if let Some(after) = rest.strip_prefix('\'') {
+            rest = skip_quoted(after, '\'');
+        } else if let Some(after) = rest.strip_prefix('`') {
+            in_template = true;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('{') {
+            brace_stack.push(false);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('}') {
+            if let Some(true) = brace_stack.pop() {
+                in_template = true;
+            }
+            rest = after;
+        } else {
+            let mut chars = rest.chars();
+            chars.next();
+            rest = chars.as_str();
+        }
+    }
+
+    None
+}
+
+fn skip_quoted(s: &str, quote: char) -> &str {
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '\n' | '\r' => break,
+            c if c == quote => break,
+            _ => {}
+        }
+    }
+    chars.as_str()
 }
 
 fn detect_script_lang(open_tag_lower: &str) -> &'static str {

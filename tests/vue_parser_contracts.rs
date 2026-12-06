@@ -101,3 +101,67 @@ async function open() {
         ],
     );
 }
+
+#[test]
+fn vue_handles_generic_attribute_angle_brackets_script_literals_and_html_comments() {
+    let source = r#"<template><slot /></template>
+<!--
+<script lang="ts">
+import { ignored } from './commented-out';
+</script>
+-->
+<script setup generic="T extends Record<string, unknown>" lang="ts">
+import { first } from './first';
+const closeDouble = "</script>";
+const closeEscaped = "keep \" </script>";
+const closeSingle = '</script>';
+const closeTemplate = `prefix ${"</script>"} </script>`;
+// </script>
+/* </script> */
+import { second } from './second';
+export interface RowProps {
+    item: T;
+}
+</script>
+"#;
+    let parsed = parse_source("src/Table.vue", source, Language::Vue, false).unwrap();
+    let imports: Vec<_> = parsed
+        .raw_imports
+        .iter()
+        .map(|import| (import.specifier.as_str(), import.kind, import.line))
+        .collect();
+
+    assert_eq!(
+        imports,
+        [
+            ("./first", ImportKind::Import, 8),
+            ("./second", ImportKind::Import, 15),
+        ]
+    );
+    assert!(parsed.declarations.contains(&SymbolDecl {
+        name: "RowProps".into(),
+        kind: SymbolKind::Interface,
+        visibility: Visibility::Public,
+        is_abstract: true,
+        line: 16,
+    }));
+}
+
+#[test]
+fn vue_recovers_script_close_after_unterminated_single_line_quote() {
+    let source = "\
+<script>
+const broken = \"unterminated
+const closeLiteral = \"</script>\";
+import { recovered } from './recovered';
+</script>
+";
+    let parsed = parse_source("src/Broken.vue", source, Language::Vue, false).unwrap();
+    let imports: Vec<_> = parsed
+        .raw_imports
+        .iter()
+        .map(|import| (import.specifier.as_str(), import.kind, import.line))
+        .collect();
+
+    assert_eq!(imports, [("./recovered", ImportKind::Import, 4)]);
+}

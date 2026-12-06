@@ -167,3 +167,216 @@ fn extends_and_references_block_parent_traversal_outside_project_root() {
         "paths from ../../outside.json must not be loaded"
     );
 }
+
+#[test]
+fn supports_dotted_json_inference_and_ts5_array_extends() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for (path, content) in [
+        (
+            "tsconfig.json",
+            r#"{
+                "extends": ["./tsconfig.base", "./tsconfig.override"],
+                "references": [{ "path": "./tsconfig.app" }],
+                "compilerOptions": {
+                    "paths": {
+                        "@child/*": ["./src/child/*"]
+                    }
+                }
+            }"#,
+        ),
+        (
+            "tsconfig.base.json",
+            r#"{
+                "compilerOptions": {
+                    "paths": {
+                        "@shared/*": ["./src/base_shared/*"],
+                        "@base/*": ["./src/base/*"]
+                    }
+                }
+            }"#,
+        ),
+        (
+            "tsconfig.override.json",
+            r#"{
+                "compilerOptions": {
+                    "paths": {
+                        "@shared/*": ["./src/override_shared/*"]
+                    }
+                }
+            }"#,
+        ),
+        (
+            "tsconfig.app.json",
+            r#"{
+                "compilerOptions": {
+                    "paths": {
+                        "@app/*": ["./src/app/*"]
+                    }
+                }
+            }"#,
+        ),
+        (
+            "src/entry.ts",
+            concat!(
+                "import '@base/a';\n",
+                "import '@shared/b';\n",
+                "import '@app/c';\n",
+                "import '@child/d';\n",
+            ),
+        ),
+        ("src/base/a.ts", "export const a = 1;"),
+        ("src/base_shared/b.ts", "export const b = 0;"),
+        ("src/override_shared/b.ts", "export const b = 1;"),
+        ("src/app/c.ts", "export const c = 1;"),
+        ("src/child/d.ts", "export const d = 1;"),
+    ] {
+        write(root, path, content);
+    }
+
+    let mut config = AnalysisConfig::new(root);
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    let targets: Vec<_> = report
+        .file_graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from == "src/entry.ts")
+        .map(|edge| edge.to.as_str())
+        .collect();
+
+    assert_eq!(
+        targets,
+        [
+            "src/app/c.ts",
+            "src/base/a.ts",
+            "src/child/d.ts",
+            "src/override_shared/b.ts",
+        ]
+    );
+}
+
+#[test]
+fn breaks_same_dir_tsconfig_ties_deterministically_and_ranks_paths_by_specificity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for (path, content) in [
+        (
+            "tsconfig.json",
+            r#"{
+                "compilerOptions": {
+                    "paths": {
+                        "*": ["./src/fallback/*"],
+                        "@app/*": ["./src/app/*"],
+                        "@app/special/*": ["./src/special/*"],
+                        "@app/special/exact": ["./src/exact.ts"]
+                    }
+                }
+            }"#,
+        ),
+        // Same dir, same paths count (4), different targets — tsconfig.json must win deterministically.
+        (
+            "tsconfig.app.json",
+            r#"{
+                "compilerOptions": {
+                    "paths": {
+                        "*": ["./src/wrong/*"],
+                        "@app/*": ["./src/wrong/*"],
+                        "@app/special/*": ["./src/wrong/*"],
+                        "@app/special/exact": ["./src/wrong/exact.ts"]
+                    }
+                }
+            }"#,
+        ),
+        (
+            "src/entry.ts",
+            concat!(
+                "import '@app/special/exact';\n",
+                "import '@app/special/item';\n",
+                "import '@app/general';\n",
+                "import 'catchall';\n",
+            ),
+        ),
+        ("src/exact.ts", "export const exact = true;"),
+        ("src/special/item.ts", "export const item = true;"),
+        ("src/app/general.ts", "export const general = true;"),
+        ("src/fallback/catchall.ts", "export const catchall = true;"),
+        // Shadowing traps under fallback/ and wrong/ to ensure specificity and tie-breaking work.
+        (
+            "src/fallback/@app/general.ts",
+            "export const shadowed = true;",
+        ),
+        (
+            "src/fallback/@app/special/item.ts",
+            "export const shadowed = true;",
+        ),
+        (
+            "src/fallback/@app/special/exact.ts",
+            "export const shadowed = true;",
+        ),
+        ("src/wrong/exact.ts", "export const wrong = true;"),
+        ("src/wrong/item.ts", "export const wrong = true;"),
+        ("src/wrong/general.ts", "export const wrong = true;"),
+        ("src/wrong/catchall.ts", "export const wrong = true;"),
+    ] {
+        write(root, path, content);
+    }
+
+    let mut config = AnalysisConfig::new(root);
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    let targets: Vec<_> = report
+        .file_graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from == "src/entry.ts")
+        .map(|edge| edge.to.as_str())
+        .collect();
+
+    assert_eq!(
+        targets,
+        [
+            "src/app/general.ts",
+            "src/exact.ts",
+            "src/fallback/catchall.ts",
+            "src/special/item.ts",
+        ]
+    );
+}
+
+#[test]
+fn prefers_tsconfig_app_json_over_jsconfig_json_in_same_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for (path, content) in [
+        (
+            "tsconfig.app.json",
+            r#"{ "compilerOptions": { "paths": { "@app/*": ["./src/from_tsconfig_app/*"] } } }"#,
+        ),
+        (
+            "jsconfig.json",
+            r#"{ "compilerOptions": { "paths": { "@app/*": ["./src/from_jsconfig/*"] } } }"#,
+        ),
+        ("src/entry.ts", "import '@app/item';"),
+        (
+            "src/from_tsconfig_app/item.ts",
+            "export const fromTsApp = true;",
+        ),
+        ("src/from_jsconfig/item.ts", "export const fromJs = true;"),
+    ] {
+        write(root, path, content);
+    }
+
+    let mut config = AnalysisConfig::new(root);
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    let targets: Vec<_> = report
+        .file_graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from == "src/entry.ts")
+        .map(|edge| edge.to.as_str())
+        .collect();
+
+    assert_eq!(targets, ["src/from_tsconfig_app/item.ts"]);
+}
