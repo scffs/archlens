@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::path::Path;
 
 use archlens::AnalysisConfig;
-use archlens::scanner::scan_repository;
+use archlens::error::ArchLensError;
+use archlens::scanner::{normalize_rel_path, scan_repository};
 use tempfile::TempDir;
 
 #[test]
@@ -54,4 +56,46 @@ fn scanner_excludes_test_paths_only_in_the_default_scan() {
         production_paths.into_iter().map(String::from).collect()
     );
     assert_eq!(scan(true), all_paths.map(String::from).collect());
+}
+
+#[test]
+fn scanner_rejects_non_directory_and_missing_roots() {
+    let temp = TempDir::new().expect("temporary repository");
+    let file = temp.path().join("single.rs");
+    fs::write(&file, "pub fn main() {}\n").expect("create fixture file");
+
+    let file_err = scan_repository(&AnalysisConfig::new(&file))
+        .expect_err("file root must be rejected as non-directory");
+    assert!(
+        matches!(file_err, ArchLensError::InvalidRoot(ref path) if path == &file),
+        "unexpected error: {file_err:?}"
+    );
+
+    let missing = temp.path().join("does_not_exist");
+    let missing_err =
+        scan_repository(&AnalysisConfig::new(&missing)).expect_err("missing root must be rejected");
+    assert!(
+        matches!(missing_err, ArchLensError::InvalidRoot(ref path) if path == &missing),
+        "unexpected error: {missing_err:?}"
+    );
+}
+
+#[test]
+fn normalize_rel_path_handles_paths_outside_root_without_double_slashes() {
+    assert_eq!(
+        normalize_rel_path(Path::new("/repo"), Path::new("/repo/src/lib.rs")),
+        "src/lib.rs"
+    );
+    assert_eq!(
+        normalize_rel_path(Path::new("/repo"), Path::new("/other/a/b.rs")),
+        "other/a/b.rs"
+    );
+    assert_eq!(
+        normalize_rel_path(Path::new("repo"), Path::new("./a/b.rs")),
+        "a/b.rs"
+    );
+    assert_eq!(
+        normalize_rel_path(Path::new("/repo"), Path::new("/repo")),
+        ""
+    );
 }

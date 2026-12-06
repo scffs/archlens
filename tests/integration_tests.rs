@@ -702,3 +702,50 @@ import './styles.css?inline';
             .any(|edge| edge.from == "plain/entry.ts")
     );
 }
+
+#[test]
+fn baseline_diff_returns_none_when_baseline_lacks_matching_view() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    write_fixture(root, "src/domain/a.ts", "export const a = 1;\n");
+    write_fixture(
+        root,
+        "src/app/b.ts",
+        "import { a } from '../domain/a';\nexport const b = a;\n",
+    );
+
+    let mut baseline_cfg = AnalysisConfig::new(root);
+    baseline_cfg.git.enabled = false;
+    let baseline = analyze(&baseline_cfg).expect("analyze baseline without components");
+    assert_eq!(baseline.default_view, "modules");
+    assert!(baseline.view("components").is_none());
+
+    let mut current_cfg = AnalysisConfig::new(root);
+    current_cfg.git.enabled = false;
+    current_cfg.components = vec![
+        ComponentRule {
+            name: "domain".to_string(),
+            patterns: vec!["src/domain/**".to_string()],
+        },
+        ComponentRule {
+            name: "app".to_string(),
+            patterns: vec!["src/app/**".to_string()],
+        },
+    ];
+    let current = analyze(&current_cfg).expect("analyze current with components");
+    assert_eq!(current.default_view, "components");
+
+    assert!(
+        compute_baseline_diff(&baseline, &current, None).is_none(),
+        "default view 'components' is absent in baseline and must not silently diff against 'modules'"
+    );
+    assert!(
+        compute_baseline_diff(&baseline, &current, Some("components")).is_none(),
+        "explicit 'components' view is absent in baseline"
+    );
+    assert!(
+        compute_baseline_diff(&baseline, &current, Some("modules")).is_some(),
+        "shared 'modules' view should still diff cleanly"
+    );
+}

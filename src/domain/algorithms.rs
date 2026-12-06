@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use petgraph::algo::tarjan_scc;
-use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::graph::{DiGraph, EdgeIndex, NodeIndex};
 
 use crate::domain::metrics::{CycleBreakEdge, DetailedFileEdge, MisplacedFile, round3, round4};
 use crate::domain::model::FileGraph;
@@ -83,8 +83,8 @@ struct SccInternalEdge<'a> {
 
 /// Compute a minimal-weight set of edges whose removal breaks every cycle inside an SCC.
 ///
-/// Prefers removing edges with the smallest file-edge weight (and non-DIP penalty tie-breaking)
-/// while ensuring the returned set is minimal (no redundant removals).
+/// Prefers removing edges with the smallest file-edge weight while ensuring the returned set is
+/// minimal (no redundant removals).
 pub fn compute_cycle_break_edges(
     scc_members: &[usize],
     node_ids: &[String],
@@ -156,17 +156,22 @@ fn compute_cycle_break_edges_inner(
     node_ids: &[String],
     internal: &[SccInternalEdge<'_>],
 ) -> Vec<CycleBreakEdge> {
-    // Sort candidate edges from cheapest to cut -> most expensive to cut.
+    let mut g = DiGraph::<(), usize>::with_capacity(k, internal.len());
+    let nodes: Vec<NodeIndex> = (0..k).map(|_| g.add_node(())).collect();
+    let mut edge_ids: Vec<Option<EdgeIndex>> = internal
+        .iter()
+        .enumerate()
+        .map(|(ei, edge)| Some(g.add_edge(nodes[edge.lu], nodes[edge.lv], ei)))
+        .collect();
+
     let mut active: Vec<bool> = vec![true; internal.len()];
     let mut removed_indices: Vec<usize> = Vec::new();
+    let mut scc_of = vec![0usize; k];
+    let mut scc_sizes = vec![0usize; k];
 
     // Iteratively remove the cheapest edge that still lies inside a non-trivial SCC.
     loop {
-        let scc_of = local_scc_map(k, internal, &active);
-        let mut scc_sizes = vec![0usize; k];
-        for &cid in &scc_of {
-            scc_sizes[cid] += 1;
-        }
+        fill_local_scc_map(&g, &mut scc_of, &mut scc_sizes);
 
         let mut best_edge: Option<(usize, usize)> = None;
         for (ei, edge) in internal.iter().enumerate() {
@@ -189,6 +194,13 @@ fn compute_cycle_break_edges_inner(
             Some((ei, _)) => {
                 active[ei] = false;
                 removed_indices.push(ei);
+                if let Some(eidx) = edge_ids[ei].take() {
+                    g.remove_edge(eidx);
+                    // `DiGraph::remove_edge` swap-removes the last edge into `eidx`.
+                    if let Some(&moved_ei) = g.edge_weight(eidx) {
+                        edge_ids[moved_ei] = Some(eidx);
+                    }
+                }
             }
             None => break,
         }
@@ -243,22 +255,15 @@ fn compute_cycle_break_edges_inner(
     suggestions
 }
 
-fn local_scc_map(k: usize, internal: &[SccInternalEdge<'_>], active: &[bool]) -> Vec<usize> {
-    let mut g = DiGraph::<usize, ()>::with_capacity(k, internal.len());
-    let nodes: Vec<NodeIndex> = (0..k).map(|i| g.add_node(i)).collect();
-    for (ei, edge) in internal.iter().enumerate() {
-        if active[ei] {
-            g.add_edge(nodes[edge.lu], nodes[edge.lv], ());
-        }
-    }
-    let sccs = tarjan_scc(&g);
-    let mut map = vec![0usize; k];
+fn fill_local_scc_map(g: &DiGraph<(), usize>, scc_of: &mut [usize], scc_sizes: &mut [usize]) {
+    let sccs = tarjan_scc(g);
+    scc_sizes.fill(0);
     for (cid, comp) in sccs.iter().enumerate() {
+        scc_sizes[cid] = comp.len();
         for &n in comp {
-            map[n.index()] = cid;
+            scc_of[n.index()] = cid;
         }
     }
-    map
 }
 
 fn is_reachable(
