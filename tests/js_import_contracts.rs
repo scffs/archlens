@@ -89,3 +89,30 @@ import { type as local } from './named';
         );
     }
 }
+
+#[test]
+fn dynamic_imports_skip_comments_but_never_skip_computed_arguments() {
+    let source = r#"import(/* webpackChunkName: "panel" */ './panel');
+require(/* optional */ /* legacy */ "./legacy");
+import(/* dynamic */ target, './ignored');
+require(/* no argument */);
+import(/* i18n */ `./locale/${name}`);"#;
+    for (path, language) in [
+        ("entry.ts", Language::TypeScript),
+        ("entry.js", Language::JavaScript),
+    ] {
+        let parsed = parse_source(path, source, language, false).unwrap();
+        let imports: Vec<_> = parsed
+            .raw_imports
+            .iter()
+            .map(|import| (import.specifier.as_str(), import.kind, import.line))
+            .collect();
+        assert_eq!(
+            imports,
+            [
+                ("./panel", ImportKind::Dynamic, 1),
+                ("./legacy", ImportKind::Dynamic, 2)
+            ]
+        );
+    }
+}
