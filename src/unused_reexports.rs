@@ -288,10 +288,12 @@ fn resolve_rust_ref_with_mod_path(
     specifier: &str,
     inline_modules: &HashMap<Vec<String>, HashSet<String>>,
 ) -> Option<(String, Vec<String>, bool)> {
-    if let Some((first, _)) = specifier.split_once("::")
-        && inline_modules
-            .get(in_mod_path)
-            .is_some_and(|children| children.contains(first))
+    let first = specifier
+        .split_once("::")
+        .map_or(specifier, |(name, _)| name);
+    if inline_modules
+        .get(in_mod_path)
+        .is_some_and(|children| children.contains(first))
     {
         let prefix = std::iter::once("self").chain(in_mod_path.iter().map(String::as_str));
         let path = prefix

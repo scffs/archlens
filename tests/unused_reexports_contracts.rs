@@ -1327,14 +1327,15 @@ fn rust_bare_paths_resolve_to_the_correct_inline_module() {
         pub fn handle(_: api::Error) {}
         mod api { pub use std::fmt::Error; }
         mod outer {
-            mod api { pub use std::io::{Error, Result}; }
+            mod api { pub use std::io::{Error, Result, Write}; }
             use api::Result as LocalResult;
-            fn run() -> LocalResult<()> { Ok(()) }
+            use api as local;
+            fn run(_: &dyn local::Write) -> LocalResult<()> { Ok(()) }
         }
     ",
     );
     let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).unwrap();
-    assert_eq!(report.reexports_checked, 4);
+    assert_eq!(report.reexports_checked, 5);
     let unused: Vec<_> = report
         .unused
         .iter()
