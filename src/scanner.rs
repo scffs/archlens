@@ -46,7 +46,7 @@ pub(crate) fn scan_repository_with(
         .standard_filters(true)
         .hidden(true)
         .filter_entry(move |entry| {
-            if entry.depth() == 0 || !entry.file_type().is_some_and(|ty| ty.is_dir()) {
+            if !entry.file_type().is_some_and(|ty| ty.is_dir()) {
                 return true;
             }
             let mut dir = normalize_rel_path(&root, entry.path());

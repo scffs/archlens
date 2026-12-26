@@ -66,8 +66,7 @@ impl ProjectIndex {
             .standard_filters(true)
             .hidden(true)
             .filter_entry(|entry| {
-                entry.depth() == 0
-                    || !matches!(entry.file_name().to_str(), Some("node_modules" | "target"))
+                !matches!(entry.file_name().to_str(), Some("node_modules" | "target"))
             })
             .build();
 

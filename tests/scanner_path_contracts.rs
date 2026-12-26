@@ -136,22 +136,25 @@ fn incomplete_walks_cannot_pass_as_empty_scans() {
     fs::write(nested.join("lib.rs"), "pub use std::fmt::Error;").unwrap();
     // Leave descriptors for the loader, but too few for the complete directory walk.
     for command in ["analyze", "unused-reexports"] {
-        let result = std::process::Command::new("sh")
-            .args([
-                "-c",
-                r#"ulimit -n 10 && exec "$@""#,
-                "sh",
-                env!("CARGO_BIN_EXE_archlens"),
-                command,
-            ])
-            .arg(root)
-            .output()
-            .unwrap();
+        let mut cli = std::process::Command::new("sh");
+        cli.args([
+            "-c",
+            r#"ulimit -n 10 && exec "$@""#,
+            "sh",
+            env!("CARGO_BIN_EXE_archlens"),
+            command,
+        ])
+        .arg(root);
+        let result = cli.output().unwrap();
         assert_eq!(result.status.code(), Some(2), "{result:?}");
         assert!(
             String::from_utf8_lossy(&result.stderr).contains(root.to_string_lossy().as_ref()),
             "{result:?}"
         );
         assert_eq!(result.stdout, b"");
+
+        // Fully excluded subtrees need no readable descendants.
+        let excluded = cli.args(["--exclude", "**/src/**"]).output().unwrap();
+        assert!(excluded.status.success(), "{excluded:?}");
     }
 }
