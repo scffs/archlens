@@ -1292,3 +1292,84 @@ fn ts_import_type_export_type_and_cli_exit_code_2() {
         .expect("run archlens binary");
     assert_eq!(output.status.code(), Some(2));
 }
+
+#[test]
+fn skipped_languages_are_neither_read_nor_counted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(dir.path(), "index.ts", "export { Button } from './ui';");
+    write(dir.path(), "ui.ts", "export class Button {}");
+    write(dir.path(), "main.go", "package main");
+    fs::write(
+        dir.path().join("legacy.py"),
+        b"# coding: latin-1\ns = '\xe9'\n",
+    )
+    .unwrap();
+
+    let mut config = AnalysisConfig::new(dir.path());
+    let report = find_unused_reexports(&config).unwrap();
+    assert_eq!(report.files_scanned, 2);
+    assert_eq!(report.unused[0].symbol, "Button");
+
+    config.languages = vec![archlens::Language::Python];
+    let report = find_unused_reexports(&config).unwrap();
+    assert_eq!(report.files_scanned, 0);
+    assert_eq!(report.unused, []);
+}
+
+#[test]
+fn rust_bare_paths_resolve_to_the_correct_inline_module() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        r"
+        pub use std::io::Error;
+        pub fn handle(_: api::Error) {}
+        mod api { pub use std::fmt::Error; }
+        mod outer {
+            mod api { pub use std::io::{Error, Result}; }
+            use api::Result as LocalResult;
+            fn run() -> LocalResult<()> { Ok(()) }
+        }
+    ",
+    );
+    let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).unwrap();
+    assert_eq!(report.reexports_checked, 4);
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| (item.module_path.join("::"), item.symbol.as_str()))
+        .collect();
+    assert_eq!(
+        unused,
+        [(String::new(), "Error"), ("outer::api".into(), "Error")]
+    );
+}
+
+#[test]
+fn rust_external_test_modules_are_callers_only_including_their_children() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        r"
+        #[cfg(test)] mod support;
+        pub use std::fmt::{Error, Result};
+    ",
+    );
+    write(
+        dir.path(),
+        "src/support.rs",
+        "mod nested;\npub use std::io::Write;",
+    );
+    write(
+        dir.path(),
+        "src/support/nested.rs",
+        "pub use std::io::Read;\nfn call(_: super::super::Error) {}",
+    );
+    let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).unwrap();
+    assert_eq!(report.files_scanned, 3);
+    assert_eq!(report.reexports_checked, 2);
+    assert_eq!(report.unused.len(), 1);
+    assert_eq!(report.unused[0].symbol, "Result");
+}
