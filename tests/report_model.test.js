@@ -246,3 +246,25 @@ test('marks active pain at the hotspot boundary only inside the Zone of Pain', (
       zone: 'zone_of_uselessness', activePain: false,
     });
 });
+
+test('deep dependency chains and cycles work without recursive traversal', () => {
+  const size = 20000;
+  const ids = Array.from({ length: size }, (_, i) => String(i));
+  const edges = ids.slice(1).map((to, i) => ({ from: ids[i], to }));
+  const chain = model.computeTarjanScc(ids, edges);
+  expect(chain.inCycle.size).toBe(0);
+  expect(model.computePropagationCost(ids, edges)).toBe((size + 1) / (2 * size));
+
+  edges.push({ from: ids.at(-1), to: ids[0] });
+  const loop = model.computeTarjanScc(ids, edges);
+  expect(loop.cycles).toHaveLength(1);
+  expect(loop.inCycle.size).toBe(size);
+  expect(model.computePropagationCost(ids, edges)).toBe(1);
+});
+
+test('overlapping branches count downstream cycle members once, including shortcut edges', () => {
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const edges = ['ab', 'ac', 'bd', 'cd', 'db', 'de', 'ae', 'ab']
+    .map(([from, to]) => ({ from, to }));
+  expect(model.computePropagationCost(ids, edges)).toBe(17 / 36);
+});
