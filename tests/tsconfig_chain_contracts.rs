@@ -380,3 +380,69 @@ fn prefers_tsconfig_app_json_over_jsconfig_json_in_same_directory() {
 
     assert_eq!(targets, ["src/from_tsconfig_app/item.ts"]);
 }
+
+#[test]
+fn circular_configs_do_not_inherit_the_child_base_or_override_reference_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "tsconfig.json",
+        r#"{
+        "extends": ["./base", "./override", "./base"],
+        "references": [{"path":"."},{"path":"./shared"},{"path":"./shared/tsconfig.json"},{"path":"./extra"}],
+        "compilerOptions": {"baseUrl":"./child"}
+    }"#,
+    );
+    write(
+        root,
+        "base.json",
+        r#"{
+        "extends":"./tsconfig",
+        "compilerOptions":{"paths":{"@base":["base.ts"],"@override":["winner.ts"]}}
+    }"#,
+    );
+    write(
+        root,
+        "override.json",
+        r#"{"compilerOptions":{"paths":{"@override":["loser.ts"]}}}"#,
+    );
+    write(
+        root,
+        "shared/tsconfig.json",
+        r#"{
+        "references":[{"path":".."}],
+        "compilerOptions":{"paths":{"@service":["shared.ts"]}}
+    }"#,
+    );
+    write(
+        root,
+        "extra.json",
+        r#"{"compilerOptions":{"paths":{"@service":["other.ts"]}}}"#,
+    );
+    write(
+        root,
+        "entry.ts",
+        "import '@base'; import '@override'; import '@service';",
+    );
+    for file in [
+        "base.ts",
+        "child/base.ts",
+        "winner.ts",
+        "loser.ts",
+        "shared/shared.ts",
+        "other.ts",
+    ] {
+        write(root, file, "export const active = true;");
+    }
+    let mut config = AnalysisConfig::new(root);
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    let targets: Vec<_> = report
+        .file_graph
+        .edges
+        .iter()
+        .map(|edge| edge.to.as_str())
+        .collect();
+    assert_eq!(targets, ["base.ts", "shared/shared.ts", "winner.ts"]);
+}

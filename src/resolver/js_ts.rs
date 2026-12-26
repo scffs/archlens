@@ -3,6 +3,7 @@ pub(super) mod imports;
 pub use self::imports::{AliasFallback, resolve_js_ts_import_with_aliases};
 pub use crate::resolver::web_defaults::resolve_js_ts_import;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -76,7 +77,7 @@ pub fn load_tsconfig(root: &Path, abs_path: &Path, dir: &str) -> Option<TsConfig
     load_tsconfig_chain(
         &canonical_root,
         &canonical_path,
-        0,
+        &mut HashSet::new(),
         &mut base_dir,
         &mut paths,
     );
@@ -119,11 +120,11 @@ fn with_json_fallback(target: PathBuf) -> PathBuf {
 fn load_tsconfig_chain(
     canonical_root: &Path,
     abs_path: &Path,
-    depth: usize,
+    active: &mut HashSet<PathBuf>,
     base_dir: &mut Option<String>,
     paths: &mut Vec<(String, Vec<String>)>,
 ) {
-    if depth > 6 {
+    if active.len() > 6 || active.contains(abs_path) {
         return;
     }
     let Ok(raw) = std::fs::read_to_string(abs_path) else {
@@ -134,30 +135,28 @@ fn load_tsconfig_chain(
         return;
     };
 
+    // Only the active chain is cyclic. A later parent may intentionally override
+    // an earlier one, so keep the order of the extends array.
+    active.insert(abs_path.to_owned());
     let cfg_dir = abs_path
         .parent()
         .map_or_else(String::new, |p| normalize_rel_path(canonical_root, p));
 
     // Follow `extends` chain (supports both single string and TS 5.0+ array of strings).
-    let extends_entries: Vec<&str> = match json.get("extends") {
+    let mut extends_entries: Vec<&str> = match json.get("extends") {
         Some(Value::String(s)) => vec![s.as_str()],
         Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).collect(),
         _ => Vec::new(),
     };
     if let Some(parent) = abs_path.parent() {
+        extends_entries.dedup();
         for extends_val in extends_entries {
             if !extends_val.starts_with('.') {
                 continue;
             }
             let target = with_json_fallback(parent.join(extends_val));
             if let Some(canonical_target) = resolve_tsconfig_target(canonical_root, &target) {
-                load_tsconfig_chain(
-                    canonical_root,
-                    &canonical_target,
-                    depth + 1,
-                    base_dir,
-                    paths,
-                );
+                load_tsconfig_chain(canonical_root, &canonical_target, active, base_dir, paths);
             }
         }
     }
@@ -166,6 +165,7 @@ fn load_tsconfig_chain(
     if let Some(refs) = json.get("references").and_then(Value::as_array)
         && let Some(parent) = abs_path.parent()
     {
+        let mut referenced = HashSet::new();
         for r in refs {
             if let Some(ref_path) = r.get("path").and_then(Value::as_str) {
                 let target = parent.join(ref_path);
@@ -174,12 +174,14 @@ fn load_tsconfig_chain(
                 } else {
                     with_json_fallback(target)
                 };
-                if let Some(canonical_target) = resolve_tsconfig_target(canonical_root, &target) {
+                if let Some(canonical_target) = resolve_tsconfig_target(canonical_root, &target)
+                    && referenced.insert(canonical_target.clone())
+                {
                     let mut ref_paths = Vec::new();
                     load_tsconfig_chain(
                         canonical_root,
                         &canonical_target,
-                        depth + 1,
+                        active,
                         &mut None,
                         &mut ref_paths,
                     );
@@ -219,6 +221,7 @@ fn load_tsconfig_chain(
             }
         }
     }
+    active.remove(abs_path);
 }
 
 /// Strip `//` line comments, `/* ... */` block comments, and trailing commas from JSONC text.
