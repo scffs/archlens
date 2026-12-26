@@ -544,7 +544,7 @@ fn rust_reexports_track_original_names_through_long_and_wildcard_chains() {
             ),
             (
                 "src/client.rs",
-                "use crate::{Public, all::Shared, chain::Deep};",
+                "use crate::{Public, all::Shared, chain::Deep, exports::ViaRoot};",
             ),
             (
                 "src/first.rs",
@@ -557,7 +557,10 @@ fn rust_reexports_track_original_names_through_long_and_wildcard_chains() {
             ),
             ("src/other.rs", "pub struct Public;"),
             ("src/all.rs", "pub use crate::exports::*;"),
-            ("src/exports.rs", "pub use crate::model::Shared;"),
+            (
+                "src/exports.rs",
+                "pub use crate::model::Shared;\npub use crate::Public as ViaRoot;",
+            ),
             ("src/chain.rs", "pub use crate::step0::Deep;"),
         ],
     );
@@ -584,7 +587,10 @@ fn rust_reexports_track_original_names_through_long_and_wildcard_chains() {
         .collect();
     assert_eq!(dependencies.len(), 1, "{dependencies:?}");
     assert_eq!(dependencies[0].to, "src/model.rs");
-    assert_eq!(dependencies[0].symbols, ["Deep", "Public", "Shared"]);
+    assert_eq!(
+        dependencies[0].symbols,
+        ["Deep", "Public", "Shared", "ViaRoot"]
+    );
 }
 
 #[test]

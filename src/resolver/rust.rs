@@ -499,10 +499,13 @@ fn resolve_rust_import_inner(
         RustPathMatch::External(first) => return ResolveOutcome::External(first.to_string()),
     };
 
-    if let Some(&symbol) = tail.first()
+    // When indexing a direct re-export, record the module even if the crate
+    // root exports the name via another facade. Its table is not built yet.
+    if follow_reexports
+        && let Some(&symbol) = tail.first()
         && !index.file_declares_symbol(&file, symbol)
     {
-        if follow_reexports && let Some(target) = resolve_reexport_symbol(index, &file, symbol) {
+        if let Some(target) = resolve_reexport_symbol(index, &file, symbol) {
             return ResolveOutcome::Internal(target.to_owned());
         }
         if require_symbol {
