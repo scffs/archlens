@@ -3,15 +3,22 @@ use std::collections::BTreeSet;
 use crate::domain::metrics::{AnalysisReport, BaselineDiff, RuleViolation, round4};
 pub use crate::report::json::load_report_json;
 
+impl BaselineDiff {
+    /// Check for newly introduced cycles or rule violations, even when other problems were resolved.
+    pub fn has_regressions(&self) -> bool {
+        !self.new_cycles.is_empty() || !self.new_rule_violations.is_empty()
+    }
+}
+
 /// Compare `current` against `baseline` for the specified view (or `current.default_view`).
 ///
-/// Returns `None` if `baseline` does not contain a matching view with the same ID.
+/// Returns `None` if either report lacks the selected view.
 pub fn compute_baseline_diff(
     baseline: &AnalysisReport,
     current: &AnalysisReport,
     view_id: Option<&str>,
 ) -> Option<BaselineDiff> {
-    let cur_view = current.view_or_first(view_id)?;
+    let cur_view = current.view(view_id.unwrap_or(&current.default_view))?;
     let base_view = baseline.view(&cur_view.id)?;
 
     let base_cycles: BTreeSet<Vec<String>> = base_view

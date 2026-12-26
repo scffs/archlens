@@ -12,7 +12,10 @@ use archlens::domain::model::Language;
 use archlens::report::html::write_html_report;
 use archlens::report::json::{load_report_json, write_json_report};
 use archlens::report::terminal::{render_diff_summary, render_terminal_summary};
-use archlens::{find_unused_reexports, render_unused_reexports_terminal};
+use archlens::{
+    AnalysisReport, ArchLensError, BaselineDiff, find_unused_reexports,
+    render_unused_reexports_terminal,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -96,6 +99,10 @@ struct AnalyzeArgs {
     /// Optional baseline JSON report to compute PR/commit architectural delta.
     #[arg(long)]
     baseline: Option<PathBuf>,
+
+    /// Exit with code 1 for new cycles or rule violations compared with the baseline.
+    #[arg(long, requires = "baseline")]
+    fail_on_regression: bool,
 
     /// Granularity view for terminal summary and threshold checks (e.g. `modules`, `packages`, `folders-d2`, `files`, `components`).
     #[arg(long)]
@@ -272,6 +279,16 @@ fn run_unused_reexports(args: UnusedReexportsArgs) -> archlens::Result<ExitCode>
     Ok(ExitCode::SUCCESS)
 }
 
+fn compare_reports(
+    baseline: &AnalysisReport,
+    current: &AnalysisReport,
+    view: Option<&str>,
+) -> archlens::Result<BaselineDiff> {
+    compute_baseline_diff(baseline, current, view).ok_or_else(|| {
+        ArchLensError::MissingComparisonView(view.unwrap_or(&current.default_view).to_owned())
+    })
+}
+
 fn run_diff(
     baseline_path: &Path,
     current_path: &Path,
@@ -280,14 +297,10 @@ fn run_diff(
 ) -> archlens::Result<ExitCode> {
     let base = load_report_json(baseline_path)?;
     let cur = load_report_json(current_path)?;
-    if let Some(diff) = compute_baseline_diff(&base, &cur, view) {
-        print!("{}", render_diff_summary(&diff));
-        let regressed = !diff.new_cycles.is_empty() || !diff.new_rule_violations.is_empty();
-        if fail_on_regression && regressed {
-            return Ok(ExitCode::from(1));
-        }
-    } else {
-        println!("No overlapping views to compare.");
+    let diff = compare_reports(&base, &cur, view)?;
+    print!("{}", render_diff_summary(&diff));
+    if fail_on_regression && diff.has_regressions() {
+        return Ok(ExitCode::from(1));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -417,7 +430,7 @@ fn run_analyze(args: AnalyzeArgs) -> archlens::Result<ExitCode> {
             let violations = evaluate_thresholds(view, &cfg.thresholds, &report.rule_violations);
             report.default_view.clone_from(view_id);
             report.check_violations = violations;
-        } else {
+        } else if args.baseline.is_none() {
             let available: Vec<&str> = report.views.iter().map(|v| v.id.as_str()).collect();
             eprintln!(
                 "warning: view '{view_id}' not found; available views: {}",
@@ -428,7 +441,7 @@ fn run_analyze(args: AnalyzeArgs) -> archlens::Result<ExitCode> {
 
     if let Some(ref baseline_path) = args.baseline {
         let base = load_report_json(baseline_path)?;
-        report.baseline_diff = compute_baseline_diff(&base, &report, args.view.as_deref());
+        report.baseline_diff = Some(compare_reports(&base, &report, args.view.as_deref())?);
     }
 
     if let Some(ref html_path) = args.html {
@@ -449,7 +462,12 @@ fn run_analyze(args: AnalyzeArgs) -> archlens::Result<ExitCode> {
         print!("{}", render_terminal_summary(&report, args.view.as_deref()));
     }
 
-    if report.check_violations.is_empty() {
+    let regressed = args.fail_on_regression
+        && report
+            .baseline_diff
+            .as_ref()
+            .is_some_and(BaselineDiff::has_regressions);
+    if report.check_violations.is_empty() && !regressed {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::from(1))

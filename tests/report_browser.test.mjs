@@ -17,6 +17,16 @@ function checkReport() {
 
   try {
     check(document.getElementById('project-title').textContent.includes('archlens ·'), 'load report');
+    const views = document.getElementById('view-select');
+    const selectView = id => {
+      views.value = id;
+      views.dispatchEvent(new Event('change'));
+    };
+    check(document.querySelector('#kpi-strip .delta-pill'), 'show module changes');
+    selectView('files');
+    check(!document.querySelector('#kpi-strip .delta-pill'), 'hide module changes on files');
+    selectView('modules');
+    check(document.querySelector('#kpi-strip .delta-pill'), 'restore module changes');
     openTab('dsm');
     document.querySelector('td.cell-dep').click();
     document.querySelector('#inspector [data-cut-file]').click();
@@ -92,11 +102,14 @@ test('the CLI report works offline across graph, DSM, inspector and What-If', as
   const temp = (await $`mktemp -d ${temporaryDirectory + '/archlens-report-XXXXXX'}`.quiet().text()).trim();
   try {
     const fixture = temp + '/source';
-    await Bun.write(fixture + '/src/app/entry.ts', "import { value } from '../core/value';\n");
-    await Bun.write(fixture + '/src/core/value.ts', 'export function value() { return 1; }\n');
-    const output = temp + '/report.html';
     const binary = Bun.env.ARCHLENS_BIN ?? root + '/target/debug/archlens';
-    const cli = Bun.spawn([binary, 'analyze', fixture, '--no-git', '--quiet', '--html', output], {
+    const baseline = temp + '/baseline.json';
+    await Bun.write(fixture + '/src/app/entry.ts', 'export function main() {}');
+    await Bun.write(fixture + '/src/core/value.ts', 'export function value() { return 1; }\n');
+    await $`${binary} analyze ${fixture} --no-git --quiet --json ${baseline}`.quiet();
+    await Bun.write(fixture + '/src/app/entry.ts', "import { value } from '../core/value';\n");
+    const output = temp + '/report.html';
+    const cli = Bun.spawn([binary, 'analyze', fixture, '--no-git', '--quiet', '--baseline', baseline, '--html', output], {
       stdout: 'ignore', stderr: 'pipe', timeout: 10000, killSignal: 'SIGKILL',
     });
     const errors = cli.stderr.text();

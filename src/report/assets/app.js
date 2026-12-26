@@ -257,7 +257,7 @@
   function renderKpis() {
     const v = currentView();
     const s = v.summary;
-    const diff = REPORT.baseline_diff;
+    const diff = REPORT.baseline_diff?.baseline_view === v.id ? REPORT.baseline_diff : null;
     const strip = document.getElementById('kpi-strip');
     const ruleCount = (REPORT.rule_violations || []).length;
 
