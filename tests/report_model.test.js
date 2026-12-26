@@ -247,6 +247,25 @@ test('marks active pain at the hotspot boundary only inside the Zone of Pain', (
     });
 });
 
+test('focus follows active dependencies in each direction and keeps the shortest hop', () => {
+  const edges = [
+    { from: 'a', to: 'b' },
+    { from: 'b', to: 'c' },
+    { from: 'c', to: 'a' },
+    { from: 'b', to: 'd' },
+    { from: 'a', to: 'cut', isAllCut: true },
+    { from: 'temporal', to: 'a', isTemporal: true },
+  ];
+  expect([...model.computeBlastRadius(edges, 'a', 1, 'downstream').keys()]).toEqual(['a', 'b']);
+  expect([...model.computeBlastRadius(edges, 'a', 1, 'upstream').keys()]).toEqual(['a', 'c']);
+  expect(model.computeBlastRadius(edges, 'a')).toEqual(new Map([
+    ['a', { hop: 0, dir: 'self' }],
+    ['b', { hop: 1, dir: 'both' }],
+    ['c', { hop: 1, dir: 'both' }],
+    ['d', { hop: 2, dir: 'downstream' }],
+  ]));
+});
+
 test('Path Finder finds the shortest route beyond the old depth and breadth limits', () => {
   const ids = Array.from({ length: 20 }, (_, i) => String(i));
   const links = ids.slice(1).map((to, i) => ({ from: ids[i], to }));

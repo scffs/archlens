@@ -609,10 +609,10 @@ const ArchModel = (() => {
     const result = new Map([[startId, { hop: 0, dir: 'self' }]]);
 
     function bfs(adj, dirLabel) {
-      const q = [[startId, 0]];
+      const queue = [[startId, 0]];
       const visited = new Set([startId]);
-      while (q.length > 0) {
-        const [cur, d] = q.shift();
+      for (let i = 0; i < queue.length; i++) {
+        const [cur, d] = queue[i];
         if (d >= maxDepth) continue;
         for (const nxt of adj.get(cur) || []) {
           if (!visited.has(nxt)) {
@@ -623,7 +623,7 @@ const ArchModel = (() => {
             } else if (prev.dir !== dirLabel && prev.dir !== 'self') {
               prev.dir = 'both';
             }
-            q.push([nxt, d + 1]);
+            queue.push([nxt, d + 1]);
           }
         }
       }
