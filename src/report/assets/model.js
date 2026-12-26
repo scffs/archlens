@@ -617,10 +617,10 @@ const ArchModel = (() => {
     const result = new Map([[startId, { hop: 0, dir: 'self' }]]);
 
     function bfs(adj, dirLabel) {
-      const q = [[startId, 0]];
+      const queue = [[startId, 0]];
       const visited = new Set([startId]);
-      while (q.length > 0) {
-        const [cur, d] = q.shift();
+      for (let i = 0; i < queue.length; i++) {
+        const [cur, d] = queue[i];
         if (d >= maxDepth) continue;
         for (const nxt of adj.get(cur) || []) {
           if (!visited.has(nxt)) {
@@ -631,7 +631,7 @@ const ArchModel = (() => {
             } else if (prev.dir !== dirLabel && prev.dir !== 'self') {
               prev.dir = 'both';
             }
-            q.push([nxt, d + 1]);
+            queue.push([nxt, d + 1]);
           }
         }
       }
@@ -642,34 +642,58 @@ const ArchModel = (() => {
     return result;
   }
 
-  // Find shortest & near-shortest simple paths from sourceId to targetId
+  function distancesToTarget(incoming, targetId) {
+    const distances = new Map([[targetId, 0]]);
+    const queue = [targetId];
+    for (let i = 0; i < queue.length; i++) {
+      const current = queue[i];
+      for (const previous of incoming.get(current) || []) {
+        if (distances.has(previous)) continue;
+        distances.set(previous, distances.get(current) + 1);
+        queue.push(previous);
+      }
+    }
+    return distances;
+  }
+
+  // Find simple paths in increasing length, including routes up to two edges longer.
   function findPaths(edges, sourceId, targetId, maxPaths = 6) {
-    if (!sourceId || !targetId || sourceId === targetId) return [];
-    const adj = new Map();
-    for (const e of edges) {
-      if (e.isTemporal || e.isAllCut) continue;
-      if (!adj.has(e.from)) adj.set(e.from, []);
-      adj.get(e.from).push(e.to);
+    if (!sourceId || !targetId || sourceId === targetId || maxPaths <= 0) return [];
+    const outgoing = new Map();
+    const incoming = new Map();
+    for (const { from, to, isTemporal, isAllCut } of edges) {
+      if (isTemporal || isAllCut) continue;
+      if (!outgoing.has(from)) outgoing.set(from, new Set());
+      if (!incoming.has(to)) incoming.set(to, new Set());
+      outgoing.get(from).add(to);
+      incoming.get(to).add(from);
     }
 
-    const found = [];
-    let shortestLen = Infinity;
-    const queue = [[sourceId]];
-    let steps = 0;
+    const distances = distancesToTarget(incoming, targetId);
+    const shortest = distances.get(sourceId);
+    if (shortest == null) return [];
 
-    while (queue.length > 0 && found.length < maxPaths && steps < 4000) {
-      steps++;
-      const path = queue.shift();
-      if (path.length > shortestLen + 2 || path.length > 9) continue;
-      const last = path[path.length - 1];
-      for (const nxt of adj.get(last) || []) {
-        if (nxt === targetId) {
-          const full = [...path, nxt];
-          if (full.length < shortestLen) shortestLen = full.length;
-          found.push(full);
-          if (found.length >= maxPaths) break;
-        } else if (!path.includes(nxt)) {
-          queue.push([...path, nxt]);
+    // A shortest route always decreases the remaining distance at each step.
+    // Only spend the search budget on alternatives once a route is known.
+    const found = [];
+    let remainingSteps = 4000;
+    for (let length = shortest; length <= shortest + 2; length++) {
+      const path = [sourceId];
+      const onPath = new Set(path);
+      const choices = [outgoing.get(sourceId).values()];
+      while (choices.length) {
+        if (found.length && --remainingSteps < 0) return found;
+        const { value: next, done } = choices[choices.length - 1].next();
+        if (done) {
+          choices.pop();
+          onPath.delete(path.pop());
+        } else if (next === targetId) {
+          if (path.length === length) found.push([...path, next]);
+          if (found.length >= maxPaths) return found;
+        } else if (!onPath.has(next) && (distances.get(next) ?? Infinity) <= length - path.length) {
+          path.push(next);
+          onPath.add(next);
+          choices.push(outgoing.get(next).values());
         }
       }
     }
