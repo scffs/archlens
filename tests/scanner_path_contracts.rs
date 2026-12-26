@@ -99,3 +99,59 @@ fn normalize_rel_path_handles_paths_outside_root_without_double_slashes() {
         ""
     );
 }
+
+#[test]
+fn excluding_whole_directories_preserves_partial_globs_and_explicit_opt_in() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for file in [
+        "vendor/pkg/module.ts",
+        "src/generated/skip.ts",
+        "src/generated/keep.rs",
+        "src/vendor_name.ts",
+    ] {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let mut config = AnalysisConfig::new(root);
+    config.exclude.push("src/generated/*.ts".to_owned());
+    let paths = scan_repository(&config)
+        .unwrap()
+        .into_iter()
+        .map(|file| file.rel_path)
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["src/generated/keep.rs", "src/vendor_name.ts"]);
+    config.exclude.clear();
+    assert_eq!(scan_repository(&config).unwrap().len(), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn incomplete_walks_cannot_pass_as_empty_scans() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let nested = root.join("src/nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("lib.rs"), "pub use std::fmt::Error;").unwrap();
+    // Limit only the child process. Opening a second directory during traversal fails.
+    for command in ["analyze", "unused-reexports"] {
+        let result = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"ulimit -n 4 && exec "$@""#,
+                "sh",
+                env!("CARGO_BIN_EXE_archlens"),
+                command,
+            ])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(root.to_string_lossy().as_ref()),
+            "{result:?}"
+        );
+        assert_eq!(result.stdout, b"");
+    }
+}

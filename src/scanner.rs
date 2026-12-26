@@ -30,17 +30,33 @@ pub(crate) fn scan_repository_with(
     }
 
     let exclude_set = build_glob_set(&config.exclude)?;
+    // Only prune patterns that cover every descendant. A file glob can also
+    // match a directory name without excluding the files below that directory.
+    let subtree_patterns: Vec<_> = config
+        .exclude
+        .iter()
+        .filter(|pattern| pattern.ends_with("/**"))
+        .cloned()
+        .collect();
+    let subtrees = build_glob_set(&subtree_patterns)?;
+    let root = config.root.clone();
     let mut files = Vec::new();
 
     let walker = WalkBuilder::new(&config.root)
         .standard_filters(true)
         .hidden(true)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 || !entry.file_type().is_some_and(|ty| ty.is_dir()) {
+                return true;
+            }
+            let mut dir = normalize_rel_path(&root, entry.path());
+            dir.push('/');
+            !subtrees.is_match(dir)
+        })
         .build();
 
     for entry_result in walker {
-        let Ok(entry) = entry_result else {
-            continue;
-        };
+        let entry = entry_result?;
 
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
