@@ -131,15 +131,15 @@ fn excluding_whole_directories_preserves_partial_globs_and_explicit_opt_in() {
 fn incomplete_walks_cannot_pass_as_empty_scans() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
-    let nested = root.join("src/nested");
+    let nested = root.join("src/a/b/c/d/e/f/g/h/i/j");
     fs::create_dir_all(&nested).unwrap();
     fs::write(nested.join("lib.rs"), "pub use std::fmt::Error;").unwrap();
-    // Limit only the child process. Opening a second directory during traversal fails.
+    // Leave descriptors for the loader, but too few for the complete directory walk.
     for command in ["analyze", "unused-reexports"] {
         let result = std::process::Command::new("sh")
             .args([
                 "-c",
-                r#"ulimit -n 4 && exec "$@""#,
+                r#"ulimit -n 10 && exec "$@""#,
                 "sh",
                 env!("CARGO_BIN_EXE_archlens"),
                 command,
