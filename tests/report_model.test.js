@@ -246,3 +246,24 @@ test('marks active pain at the hotspot boundary only inside the Zone of Pain', (
       zone: 'zone_of_uselessness', activePain: false,
     });
 });
+
+test('Path Finder finds the shortest route beyond the old depth and breadth limits', () => {
+  const ids = Array.from({ length: 20 }, (_, i) => String(i));
+  const links = ids.slice(1).map((to, i) => ({ from: ids[i], to }));
+  const deadEnds = Array.from({ length: 4100 }, (_, i) => ({ from: '0', to: 'dead' + i }));
+  expect(model.findPaths([...deadEnds, ...links], '0', '19')).toEqual([ids]);
+  expect(model.findPaths(links, '19', '0')).toEqual([]);
+});
+
+test('Path Finder orders distinct simple paths and ignores cut and temporal links', () => {
+  const edges = [
+    { from: 'a', to: 'd', isAllCut: true },
+    { from: 'a', to: 'd', isTemporal: true },
+    ...['ab', 'ab', 'ac', 'ba', 'bc', 'cd', 'bd'].map(([from, to]) => ({ from, to })),
+  ];
+  const paths = [['a', 'b', 'd'], ['a', 'c', 'd'], ['a', 'b', 'c', 'd']];
+  expect(model.findPaths(edges, 'a', 'd')).toEqual(paths);
+  expect(model.findPaths(edges, 'a', 'd', 1)).toEqual(paths.slice(0, 1));
+  expect(model.findPaths(edges, 'a', 'd', 0)).toEqual([]);
+  expect(model.findPaths(edges, 'a', 'a')).toEqual([]);
+});
