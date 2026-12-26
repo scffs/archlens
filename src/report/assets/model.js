@@ -127,6 +127,11 @@ const ArchModel = (() => {
   }
 
   // Build hierarchical tree: package -> module -> file -> symbol
+  function viewClusters(report, viewId) {
+    const view = report.views?.find(v => v.id === viewId);
+    return new Map((view?.nodes || []).map(node => [node.id, node.louvain_cluster]));
+  }
+
   function buildHierarchy(report, whatIf) {
     const fg = report.file_graph || { files: [], edges: [] };
     const ruleViolPairs = new Set(
@@ -141,8 +146,13 @@ const ArchModel = (() => {
     const distinctPkgs = new Set(files.map(f => f.package || '<root>'));
     const multiPkg = distinctPkgs.size > 1;
 
+    const packageClusters = viewClusters(report, 'packages');
+    const moduleClusters = viewClusters(report, 'modules');
+    const fileClusters = viewClusters(report, 'files');
+    const roots = [];
+    const moduleRoots = [];
     const nodes = new Map();
-    function ensureNode(id, label, kind, parentId, pkgName = '') {
+    function ensureNode(id, label, kind, parentId, pkgName, louvainCluster = 0) {
       if (!nodes.has(id)) {
         nodes.set(id, {
           id,
@@ -160,40 +170,37 @@ const ArchModel = (() => {
           concreteCount: 0,
           language: '',
           languages: {},
-          louvainCluster: 0,
+          louvainCluster,
           declarations: [],
           fileNode: null,
           symbolDecl: null,
         });
-        if (parentId && nodes.has(parentId)) {
-          const p = nodes.get(parentId);
-          if (!p.children.includes(id)) p.children.push(id);
-        }
+        if (parentId) nodes.get(parentId).children.push(id);
+        else roots.push(id);
+        if (kind === 'module') moduleRoots.push(id);
       }
       return nodes.get(id);
     }
 
-    const roots = [];
-    const moduleRoots = [];
-    const moduleLookup = new Map();
-    const modView = (report.views || []).find(v => v.id === 'modules');
-    const modClusterMap = new Map();
-    if (modView) {
-      for (const mn of modView.nodes) {
-        for (const fp of mn.files || []) modClusterMap.set(fp, mn.louvain_cluster || 0);
+    // Resolve moves against the original hierarchy, even if the moved file is
+    // encountered before the first file that belongs to the destination.
+    const modulePackages = new Map();
+    if (movedFiles.size) {
+      for (const f of files) {
+        if (f.module_id && f.package) modulePackages.set(f.module_id, f.package);
       }
     }
 
     for (const f of files) {
-      const effectiveMod = movedFiles.get(f.path) || f.module_id || f.package || '<root>';
-      const pkgName = f.package || effectiveMod.split('/')[0] || '<root>';
+      const originalMod = f.module_id || f.package || '<root>';
+      const effectiveMod = movedFiles.get(f.path) || originalMod;
+      const pkgName = modulePackages.get(effectiveMod) || f.package || effectiveMod.split('/')[0] || '<root>';
       fileMap.set(f.path, { ...f, effectiveMod, pkgName });
 
       let parentForMod = null;
       if (multiPkg && effectiveMod !== pkgName) {
         const pkgId = `pkg:${pkgName}`;
-        ensureNode(pkgId, pkgName, 'package', null, pkgName);
-        if (!roots.includes(pkgId)) roots.push(pkgId);
+        ensureNode(pkgId, pkgName, 'package', null, pkgName, packageClusters.get(pkgName));
         parentForMod = pkgId;
       }
 
@@ -202,18 +209,15 @@ const ArchModel = (() => {
         parentForMod && effectiveMod.startsWith(pkgName + '/')
           ? effectiveMod.slice(pkgName.length + 1)
           : effectiveMod;
-      ensureNode(modId, modLabel, 'module', parentForMod, pkgName);
-      if (!parentForMod && !roots.includes(modId)) roots.push(modId);
-      if (!moduleRoots.includes(modId)) moduleRoots.push(modId);
-      moduleLookup.set(effectiveMod, modId);
+      ensureNode(modId, modLabel, 'module', parentForMod, pkgName, moduleClusters.get(effectiveMod));
 
       const fileId = `file:${f.path}`;
       const shortFile = f.path.split('/').slice(-2).join('/');
-      const fn = ensureNode(fileId, shortFile, 'file', modId, pkgName);
+      const cluster = fileClusters.get(f.path) ?? moduleClusters.get(originalMod);
+      const fn = ensureNode(fileId, shortFile, 'file', modId, pkgName, cluster);
       fn.fileNode = f;
       fn.declarations = f.declarations || [];
       fn.language = f.language || '';
-      fn.louvainCluster = modClusterMap.get(f.path) || 0;
 
       // Add top-level exported (or all if none exported) symbols under file for symbol-level drilldown
       const decls = f.declarations || [];
@@ -221,7 +225,7 @@ const ArchModel = (() => {
       const visibleDecls = decls.filter(d => !hasPub || d.visibility !== 'private').slice(0, 28);
       for (const d of visibleDecls) {
         const symId = `sym:${f.path}#${d.name}`;
-        const sn = ensureNode(symId, d.name, 'symbol', fileId, pkgName);
+        const sn = ensureNode(symId, d.name, 'symbol', fileId, pkgName, cluster);
         sn.symbolDecl = d;
         sn.loc = 1;
         sn.language = f.language || '';
@@ -272,7 +276,7 @@ const ArchModel = (() => {
 
     // Compute live module-level summary for What-If comparison
     const activeEdges = fileEdges.filter(e => !e.isCut);
-    const modIds = [...new Set(files.map(f => fileMap.get(f.path).effectiveMod))].sort();
+    const modIds = moduleRoots.map(id => id.slice('mod:'.length));
     const modEdgeMap = new Map();
     const caSets = new Map(modIds.map(id => [id, new Set()]));
     const ceSets = new Map(modIds.map(id => [id, new Set()]));

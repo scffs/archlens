@@ -246,3 +246,46 @@ test('marks active pain at the hotspot boundary only inside the Zone of Pain', (
       zone: 'zone_of_uselessness', activePain: false,
     });
 });
+
+test('What-If moves use the original destination package in either file order', () => {
+  const a = { ...sourceFile('a.js', 'alpha/m'), package: 'alpha' };
+  const b = { ...sourceFile('b.js', 'beta/n'), package: 'beta' };
+  const z = { ...sourceFile('z.js', 'alpha/k'), package: 'alpha' };
+  const movedFiles = new Map([['a.js', 'beta/n']]);
+  for (const files of [[a, b, z], [z, b, a]]) {
+    const report = { file_graph: { files, edges: [{ from: 'a.js', to: 'b.js' }] } };
+    const h = model.buildHierarchy(report, { movedFiles });
+    expect(h.roots).toEqual(['pkg:alpha', 'pkg:beta']);
+    expect(h.nodes.get('pkg:alpha').files).toEqual(['z.js']);
+    expect(h.nodes.get('pkg:beta').files.sort()).toEqual(['a.js', 'b.js']);
+    expect(h.nodes.get('mod:beta/n').parentId).toBe('pkg:beta');
+    expect(h.fileMap.get('a.js').pkgName).toBe('beta');
+    expect(h.nodes.get('file:a.js').pkgName).toBe('beta');
+    expect(model.buildHierarchy(report).nodes.get('file:a.js').parentId).toBe('mod:alpha/m');
+  }
+});
+
+test('each graph level uses its own Louvain community, preserving zero and older file fallbacks', () => {
+  const report = {
+    file_graph: {
+      files: [
+        { ...sourceFile('a.js', 'alpha/m'), package: 'alpha' },
+        { ...sourceFile('b.js', 'alpha/m'), package: 'alpha' },
+        { ...sourceFile('z.js', 'beta/n'), package: 'beta' },
+      ],
+    },
+    views: [
+      { id: 'packages', nodes: [{ id: 'alpha', louvain_cluster: 7 }] },
+      { id: 'modules', nodes: [{ id: 'alpha/m', files: ['a.js', 'b.js'], louvain_cluster: 3 }] },
+      { id: 'files', nodes: [{ id: 'a.js', louvain_cluster: 0 }, { id: 'b.js', louvain_cluster: 1 }] },
+    ],
+  };
+  const { nodes } = model.buildHierarchy(report);
+  expect(nodes.get('pkg:alpha').louvainCluster).toBe(7);
+  expect(nodes.get('mod:alpha/m').louvainCluster).toBe(3);
+  expect(nodes.get('file:a.js').louvainCluster).toBe(0);
+  expect(nodes.get('file:b.js').louvainCluster).toBe(1);
+  expect(nodes.get('file:z.js').louvainCluster).toBe(0);
+  const old = model.buildHierarchy({ ...report, views: report.views.slice(0, 2) });
+  expect(old.nodes.get('file:a.js').louvainCluster).toBe(3);
+});
