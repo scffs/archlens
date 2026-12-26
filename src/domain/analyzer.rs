@@ -1,10 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 
-use petgraph::algo::tarjan_scc;
-use petgraph::graph::{DiGraph, NodeIndex};
-
-use crate::domain::algorithms::{compute_cycle_break_edges_for_scc, compute_propagation_and_nccd};
+use crate::domain::algorithms::compute_cycle_break_edges_for_scc;
+use crate::domain::components::Components;
 use crate::domain::metrics::{
     ArchitectureView, ArchitectureZone, CycleGroup, DetailedFileEdge, NodeMetrics, RuleViolation,
     SdpViolation, ViewEdge, ViewSummary, round3, round4,
@@ -18,7 +16,7 @@ const MAX_DETAILED_FILE_EDGES: usize = 40;
 type SccEdgeList<'a> = Vec<(usize, usize, &'a [DetailedFileEdge])>;
 
 /// Compute Clean Architecture coupling, instability, abstractness, Main Sequence distance,
-/// Propagation Cost, ACD/NCCD, Tarjan SCC cycles + break suggestions, SDP violations, and DSM order.
+/// Propagation Cost, ACD/NCCD, SCC cycles + break suggestions, SDP violations, and DSM order.
 pub fn analyze_view<S: std::hash::BuildHasher>(
     graph: &FileGraph,
     projection: &ViewProjection,
@@ -98,32 +96,10 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
         }
     }
 
-    // Build petgraph DiGraph for SCC cycle detection and DSM condensation ordering.
-    let mut di = DiGraph::<usize, ()>::with_capacity(n, agg_edges.len());
-    let pg_nodes: Vec<NodeIndex> = (0..n).map(|i| di.add_node(i)).collect();
-    let edge_pairs: Vec<(usize, usize)> = agg_edges.keys().copied().collect();
-    for &(u, v) in &edge_pairs {
-        di.add_edge(pg_nodes[u], pg_nodes[v], ());
-    }
-
-    let (propagation_cost, acd, nccd) = compute_propagation_and_nccd(n, &edge_pairs);
-
-    let sccs = tarjan_scc(&di);
-    let mut node_scc: Vec<usize> = vec![0; n];
-    let mut in_cycle = vec![false; n];
-    let mut cycle_scc_ids = Vec::new();
-
-    for (scc_idx, comp) in sccs.iter().enumerate() {
-        for &pg_idx in comp {
-            node_scc[pg_idx.index()] = scc_idx;
-        }
-        if comp.len() >= 2 {
-            cycle_scc_ids.push(scc_idx);
-            for &pg_idx in comp {
-                in_cycle[pg_idx.index()] = true;
-            }
-        }
-    }
+    let components = Components::new(n, agg_edges.keys().copied());
+    let (propagation_cost, acd, nccd) = components.propagation_and_nccd();
+    let node_scc = &components.component_of;
+    let cycles = cycle_groups(&components, &node_ids, &agg_edges);
 
     // Compute per-node metrics.
     let mut nodes = Vec::with_capacity(n);
@@ -246,7 +222,7 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
             abstractness,
             distance,
             zone,
-            in_cycle: in_cycle[i],
+            in_cycle: components.members[node_scc[i]].len() > 1,
             dip_ratio,
             commits,
             churn,
@@ -263,10 +239,11 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
     let mut sdp_violations = Vec::new();
     let mut view_rule_violation_edges = 0usize;
 
-    for ((u, v), details) in &agg_edges {
-        let is_cycle_edge = in_cycle[*u] && node_scc[*u] == node_scc[*v];
+    for ((u, v), mut details) in agg_edges {
+        let weight = details.len();
+        let is_cycle_edge = node_scc[u] == node_scc[v];
         let dip_weight = details.iter().filter(|d| d.is_dip).count();
-        let is_dip_only = !details.is_empty() && dip_weight == details.len();
+        let is_dip_only = dip_weight == weight;
         let is_rule_violation = details
             .iter()
             .any(|d| violated_file_pairs.contains(&(d.from.as_str(), d.to.as_str())));
@@ -275,37 +252,36 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
         }
 
         let mut is_sdp_violation = false;
-        if let (Some(i_from), Some(i_to)) = (nodes[*u].instability, nodes[*v].instability) {
+        if let (Some(i_from), Some(i_to)) = (nodes[u].instability, nodes[v].instability) {
             let delta = i_to - i_from;
             if delta > sdp_tolerance {
                 is_sdp_violation = true;
                 sdp_violations.push(SdpViolation {
-                    from: node_ids[*u].clone(),
-                    to: node_ids[*v].clone(),
+                    from: node_ids[u].clone(),
+                    to: node_ids[v].clone(),
                     from_instability: i_from,
                     to_instability: i_to,
                     delta: round4(delta),
-                    weight: details.len(),
+                    weight,
                     is_dip_only,
                 });
             }
         }
 
-        let mut sorted_details = details.clone();
-        sorted_details.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
+        details.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
 
-        let sample_file_edges: Vec<(String, String)> = sorted_details
+        let sample_file_edges: Vec<(String, String)> = details
             .iter()
             .take(MAX_SAMPLE_FILE_EDGES)
             .map(|d| (d.from.clone(), d.to.clone()))
             .collect();
-        sorted_details.truncate(MAX_DETAILED_FILE_EDGES);
+        details.truncate(MAX_DETAILED_FILE_EDGES);
 
         edges.push(ViewEdge {
-            from: node_ids[*u].clone(),
-            to: node_ids[*v].clone(),
-            weight: details.len(),
-            file_edges: sorted_details,
+            from: node_ids[u].clone(),
+            to: node_ids[v].clone(),
+            weight,
+            file_edges: details,
             sample_file_edges,
             is_cycle_edge,
             is_sdp_violation,
@@ -322,63 +298,7 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
             .then_with(|| a.from.cmp(&b.from))
     });
 
-    // Pre-group internal edges by cycle SCC once so cycle analysis is O(E) instead of O(C * E).
-    let mut scc_internal_edges: HashMap<usize, SccEdgeList<'_>> =
-        HashMap::with_capacity(cycle_scc_ids.len());
-    for (&(u, v), details) in &agg_edges {
-        if in_cycle[u] && node_scc[u] == node_scc[v] {
-            scc_internal_edges
-                .entry(node_scc[u])
-                .or_default()
-                .push((u, v, details.as_slice()));
-        }
-    }
-
-    // Build CycleGroups with minimum feedback arc set break suggestions.
-    let mut cycles = Vec::with_capacity(cycle_scc_ids.len());
-    for scc_idx in cycle_scc_ids {
-        let member_indices: Vec<usize> = sccs[scc_idx].iter().map(|pg| pg.index()).collect();
-        let mut members: Vec<String> = member_indices
-            .iter()
-            .map(|&idx| node_ids[idx].clone())
-            .collect();
-        members.sort();
-
-        let internal_edges = scc_internal_edges
-            .get(&scc_idx)
-            .map_or(&[][..], Vec::as_slice);
-        let edge_count = internal_edges.len();
-        let mut sample_file_edges = Vec::new();
-        for &(_, _, details) in internal_edges {
-            if sample_file_edges.len() >= MAX_SAMPLE_FILE_EDGES {
-                break;
-            }
-            for d in details {
-                if sample_file_edges.len() >= MAX_SAMPLE_FILE_EDGES {
-                    break;
-                }
-                sample_file_edges.push((d.from.clone(), d.to.clone()));
-            }
-        }
-
-        let break_suggestions =
-            compute_cycle_break_edges_for_scc(&member_indices, &node_ids, internal_edges);
-
-        cycles.push(CycleGroup {
-            nodes: members,
-            edge_count,
-            sample_file_edges,
-            break_suggestions,
-        });
-    }
-    cycles.sort_by(|a, b| {
-        b.nodes
-            .len()
-            .cmp(&a.nodes.len())
-            .then_with(|| a.nodes.cmp(&b.nodes))
-    });
-
-    let dsm_order = compute_dsm_order(&nodes, &sccs, &node_scc, &agg_edges);
+    let dsm_order = compute_dsm_order(&nodes, &components);
     let summary = compute_summary(
         &nodes,
         SummaryInputs {
@@ -403,6 +323,62 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
         dsm_order,
         summary,
     }
+}
+
+fn cycle_groups(
+    components: &Components,
+    node_ids: &[String],
+    agg_edges: &BTreeMap<(usize, usize), Vec<DetailedFileEdge>>,
+) -> Vec<CycleGroup> {
+    let node_scc = &components.component_of;
+    // Pre-group internal edges by cycle SCC once so cycle analysis is O(E) instead of O(C * E).
+    let mut scc_internal_edges: HashMap<usize, SccEdgeList<'_>> = HashMap::new();
+    for (&(u, v), details) in agg_edges {
+        if node_scc[u] == node_scc[v] {
+            scc_internal_edges
+                .entry(node_scc[u])
+                .or_default()
+                .push((u, v, details.as_slice()));
+        }
+    }
+
+    let mut cycles = Vec::with_capacity(scc_internal_edges.len());
+    for (scc_idx, internal_edges) in scc_internal_edges {
+        let member_indices: Vec<usize> = components.members[scc_idx]
+            .iter()
+            .map(|pg| pg.index())
+            .collect();
+        let mut members: Vec<String> = member_indices
+            .iter()
+            .map(|&idx| node_ids[idx].clone())
+            .collect();
+        members.sort();
+
+        let edge_count = internal_edges.len();
+        let sample_file_edges = internal_edges
+            .iter()
+            .flat_map(|(_, _, details)| details.iter())
+            .take(MAX_SAMPLE_FILE_EDGES)
+            .map(|detail| (detail.from.clone(), detail.to.clone()))
+            .collect();
+
+        let break_suggestions =
+            compute_cycle_break_edges_for_scc(&member_indices, node_ids, &internal_edges);
+
+        cycles.push(CycleGroup {
+            nodes: members,
+            edge_count,
+            sample_file_edges,
+            break_suggestions,
+        });
+    }
+    cycles.sort_by(|a, b| {
+        b.nodes
+            .len()
+            .cmp(&a.nodes.len())
+            .then_with(|| a.nodes.cmp(&b.nodes))
+    });
+    cycles
 }
 
 fn classify_zone(
@@ -465,21 +441,15 @@ impl PartialOrd for DsmQueueItem {
     }
 }
 
-fn compute_dsm_order(
-    nodes: &[NodeMetrics],
-    sccs: &[Vec<NodeIndex>],
-    node_scc: &[usize],
-    agg_edges: &BTreeMap<(usize, usize), Vec<DetailedFileEdge>>,
-) -> Vec<String> {
+fn compute_dsm_order(nodes: &[NodeMetrics], components: &Components) -> Vec<String> {
+    let sccs = &components.members;
     let scc_count = sccs.len();
-    let mut rev_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); scc_count];
-    let mut indegree = vec![0usize; scc_count];
-
-    for &(u, v) in agg_edges.keys() {
-        let su = node_scc[u];
-        let sv = node_scc[v];
-        if su != sv && rev_adj[sv].insert(su) {
-            indegree[su] += 1;
+    let mut rev_adj = vec![Vec::new(); scc_count];
+    let mut indegree = Vec::with_capacity(scc_count);
+    for (from, targets) in components.dependencies.iter().enumerate() {
+        indegree.push(targets.len());
+        for &to in targets {
+            rev_adj[to].push(from);
         }
     }
 

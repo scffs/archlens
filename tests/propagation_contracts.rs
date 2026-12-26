@@ -36,3 +36,56 @@ fn propagation_includes_self_in_small_and_edgeless_graphs() {
     assert_eq!(compute_propagation_and_nccd(1, &[(0, 0)]), (1.0, 1.0, 1.0));
     assert_eq!(compute_propagation_and_nccd(3, &[]), (0.3333, 1.0, 0.6));
 }
+
+#[test]
+fn every_four_node_graph_matches_independent_transitive_closure() {
+    let pairs: Vec<_> = (0..4)
+        .flat_map(|u| (0..4).map(move |v| (u, v)))
+        .filter(|(u, v)| u != v)
+        .collect();
+    for mask in 0..(1 << pairs.len()) {
+        let edges: Vec<_> = pairs
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(bit, edge)| (mask & (1 << bit) != 0).then_some(edge))
+            .collect();
+        let mut paths = [[false; 4]; 4];
+        for (i, row) in paths.iter_mut().enumerate() {
+            row[i] = true;
+        }
+        for &(from, to) in &edges {
+            paths[from][to] = true;
+        }
+        for via in 0..4 {
+            for from in 0..4 {
+                for to in 0..4 {
+                    paths[from][to] |= paths[from][via] && paths[via][to];
+                }
+            }
+        }
+        let count = paths
+            .into_iter()
+            .flatten()
+            .filter(|reachable| *reachable)
+            .count() as f64;
+        // A four-node balanced tree has path lengths 1, 2, 2 and 3.
+        assert_eq!(
+            compute_propagation_and_nccd(4, &edges),
+            (count / 16.0, count / 4.0, count / 8.0),
+            "{edges:?}"
+        );
+    }
+}
+
+#[test]
+fn deep_chains_and_cycles_keep_self_reachability_without_quadratic_storage() {
+    let n = 100_000;
+    let mut edges: Vec<_> = (1..n).map(|node| (node - 1, node)).collect();
+    let (cost, acd, _) = compute_propagation_and_nccd(n, &edges);
+    assert_eq!((cost, acd), (0.5, 50_000.5));
+
+    edges.push((n - 1, 0));
+    let (cost, acd, _) = compute_propagation_and_nccd(n, &edges);
+    assert_eq!((cost, acd), (1.0, 100_000.0));
+}
