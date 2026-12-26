@@ -80,13 +80,18 @@ impl Components {
         for (id, targets) in self.dependencies.iter().enumerate() {
             let weight = self.members[id].len();
             let mut count = weight;
-            if let Some(&last) = targets.last() {
-                // All components in first[last]..=last are reachable from last.
-                // Reuse its total for chains and shortcuts within that range.
-                if last + 1 == id {
+            if let Some((&last, others)) = targets.split_last() {
+                // In dependency-first order an adjacent edge extends the
+                // contiguous run of reachable components ending at this node.
+                if id.abs_diff(last) == 1 {
                     first[id] = first[last];
                 }
-                if targets[0] >= first[last] {
+                // A sole dependency always supplies the complete answer.
+                // Shortcuts into its contiguous run cannot add new nodes.
+                if others
+                    .first()
+                    .is_none_or(|&earliest| earliest >= first[last])
+                {
                     count += reachable[last];
                 } else {
                     // Branches can overlap. Count each component once, using
