@@ -487,45 +487,29 @@ fn resolve_rust_import_inner(
         return ResolveOutcome::External(String::new());
     }
 
-    match resolve_rust_path_core(index, from_file, &segments) {
-        RustPathMatch::Module { file, tail } => {
-            let target = if follow_reexports {
-                follow_reexport_chain(index, &file, tail)
-            } else {
-                file
-            };
-            ResolveOutcome::Internal(target)
+    let (file, tail, require_symbol) = match resolve_rust_path_core(index, from_file, &segments) {
+        RustPathMatch::Module { file, tail } | RustPathMatch::DirectFile { file, tail } => {
+            (file, tail, false)
         }
-        // Only resolve to crate entry (`lib.rs`/`main.rs`) if the referenced symbol is actually
-        // declared or re-exported there — never as a blind fallback that creates false cycles.
-        RustPathMatch::CrateEntry { entry, tail } => {
-            if let Some(&sym) = tail.first() {
-                if follow_reexports && let Some(reexp) = resolve_reexport_symbol(index, &entry, sym)
-                {
-                    return ResolveOutcome::Internal(follow_reexport_chain(index, &reexp, tail));
-                }
-                if index.file_declares_symbol(&entry, sym) {
-                    return ResolveOutcome::Internal(entry);
-                }
-                ResolveOutcome::Unresolved(raw.specifier.clone())
-            } else {
-                ResolveOutcome::Internal(entry)
-            }
-        }
-        RustPathMatch::DirectFile { file, tail } => {
-            if let Some(&sym) = tail.first()
-                && follow_reexports
-                && let Some(reexp) = resolve_reexport_symbol(index, &file, sym)
-            {
-                return ResolveOutcome::Internal(follow_reexport_chain(index, &reexp, tail));
-            }
-            ResolveOutcome::Internal(file)
-        }
+        // A crate entry is only a fallback. A blind match creates false cycles.
+        RustPathMatch::CrateEntry { entry, tail } => (entry, tail, true),
         RustPathMatch::SelfFile { .. } | RustPathMatch::UnresolvedLocal => {
-            ResolveOutcome::Unresolved(raw.specifier.clone())
+            return ResolveOutcome::Unresolved(raw.specifier.clone());
         }
-        RustPathMatch::External(first) => ResolveOutcome::External(first.to_string()),
+        RustPathMatch::External(first) => return ResolveOutcome::External(first.to_string()),
+    };
+
+    if let Some(&symbol) = tail.first()
+        && !index.file_declares_symbol(&file, symbol)
+    {
+        if follow_reexports && let Some(target) = resolve_reexport_symbol(index, &file, symbol) {
+            return ResolveOutcome::Internal(target.to_owned());
+        }
+        if require_symbol {
+            return ResolveOutcome::Unresolved(raw.specifier.clone());
+        }
     }
+    ResolveOutcome::Internal(file)
 }
 
 fn integration_test_crate_root(index: &ProjectIndex, from_file: &str) -> Option<(String, String)> {
@@ -542,38 +526,37 @@ fn integration_test_crate_root(index: &ProjectIndex, from_file: &str) -> Option<
     None
 }
 
-fn follow_reexport_chain(index: &ProjectIndex, start_file: &str, tail: &[&str]) -> String {
-    let Some(&sym) = tail.first() else {
-        return start_file.to_string();
-    };
-    let mut current = start_file.to_string();
-    for _ in 0..4 {
-        if index.file_declares_symbol(&current, sym) {
-            return current;
+fn resolve_reexport_symbol<'a>(
+    index: &'a ProjectIndex,
+    file: &'a str,
+    symbol: &'a str,
+) -> Option<&'a str> {
+    let mut pending = vec![(file, symbol)];
+    let mut seen = HashSet::new();
+    let mut named_target = None;
+    while let Some((file, symbol)) = pending.pop() {
+        if !seen.insert((file, symbol)) {
+            continue;
         }
-        if let Some(next) = resolve_reexport_symbol(index, &current, sym)
-            && next != current
-        {
-            current = next;
-        } else {
-            break;
+        if index.file_declares_symbol(file, symbol) {
+            return Some(file);
         }
-    }
-    current
-}
-
-fn resolve_reexport_symbol(index: &ProjectIndex, file: &str, symbol: &str) -> Option<String> {
-    if let Some(target) = index.reexports.get(&(file.to_string(), symbol.to_string())) {
-        return Some(target.clone());
-    }
-    if let Some(wildcards) = index.wildcard_reexports.get(file) {
-        for candidate in wildcards {
-            if index.file_declares_symbol(candidate, symbol) {
-                return Some(candidate.clone());
-            }
+        let key = (file.to_owned(), symbol.to_owned());
+        if let Some(target) = index.reexports.get(&key) {
+            let original = index
+                .reexport_originals
+                .get(&key)
+                .map_or(symbol, String::as_str);
+            named_target = Some(target.as_str());
+            pending.push((target, original));
+        } else if let Some(wildcards) = index.wildcard_reexports.get(file) {
+            // Search wildcard branches in source order but never infer a match
+            // from a wildcard alone.
+            pending.extend(wildcards.iter().rev().map(|path| (path.as_str(), symbol)));
         }
     }
-    None
+    // A named re-export may target a macro-generated item without a declaration.
+    named_target
 }
 
 fn resolve_mod_decl(index: &ProjectIndex, from_file: &str, mod_name: &str) -> ResolveOutcome {
