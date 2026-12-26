@@ -132,6 +132,8 @@ const ArchModel = (() => {
     return new Map((view?.nodes || []).map(node => [node.id, node.louvain_cluster]));
   }
 
+  const moduleIdOf = file => file.module_id || file.package || '<root>';
+
   function buildHierarchy(report, whatIf) {
     const fg = report.file_graph || { files: [], edges: [] };
     const ruleViolPairs = new Set(
@@ -184,17 +186,17 @@ const ArchModel = (() => {
 
     // Resolve moves against the original hierarchy, even if the moved file is
     // encountered before the first file that belongs to the destination.
-    const modulePackages = new Map();
+    const moduleOwners = new Map();
     if (movedFiles.size) {
-      for (const f of files) {
-        if (f.module_id && f.package) modulePackages.set(f.module_id, f.package);
-      }
+      for (const f of files) moduleOwners.set(moduleIdOf(f), f);
     }
 
     for (const f of files) {
-      const originalMod = f.module_id || f.package || '<root>';
-      const effectiveMod = movedFiles.get(f.path) || originalMod;
-      const pkgName = modulePackages.get(effectiveMod) || f.package || effectiveMod.split('/')[0] || '<root>';
+      const originalMod = moduleIdOf(f);
+      const destination = movedFiles.get(f.path);
+      const effectiveMod = destination || originalMod;
+      const owner = moduleOwners.get(destination) || f;
+      const pkgName = owner.package || effectiveMod.split('/')[0] || '<root>';
       fileMap.set(f.path, { ...f, effectiveMod, pkgName });
 
       let parentForMod = null;

@@ -265,6 +265,18 @@ test('What-If moves use the original destination package in either file order', 
   }
 });
 
+test('moving out of a package does not assign that package to a loose module', () => {
+  const app = { ...sourceFile('app/a.js', 'app/a'), package: 'app' };
+  const tool = sourceFile('tools/run.js', 'tools');
+  const movedFiles = new Map([[app.path, 'tools']]);
+  for (const files of [[app, tool], [tool, app]]) {
+    const hierarchy = model.buildHierarchy({ file_graph: { files } }, { movedFiles });
+    expect(hierarchy.roots).toEqual(['mod:tools']);
+    expect(hierarchy.nodes.get('file:app/a.js').pkgName).toBe('tools');
+    expect(hierarchy.nodes.get('mod:tools').files.sort()).toEqual(['app/a.js', 'tools/run.js']);
+  }
+});
+
 test('each graph level uses its own Louvain community, preserving zero and older file fallbacks', () => {
   const report = {
     file_graph: {
