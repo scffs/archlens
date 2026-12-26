@@ -34,36 +34,48 @@ const ArchModel = (() => {
     const stack = [];
     const sccs = [];
 
-    function strongconnect(v) {
-      indexMap.set(v, idx);
-      lowlink.set(v, idx);
-      idx++;
-      stack.push(v);
-      onStack.add(v);
-
-      for (const w of adj.get(v) || []) {
-        if (!indexMap.has(w)) {
-          strongconnect(w);
-          lowlink.set(v, Math.min(lowlink.get(v), lowlink.get(w)));
-        } else if (onStack.has(w)) {
-          lowlink.set(v, Math.min(lowlink.get(v), indexMap.get(w)));
-        }
-      }
-
-      if (lowlink.get(v) === indexMap.get(v)) {
-        const comp = [];
-        while (true) {
-          const w = stack.pop();
-          onStack.delete(w);
-          comp.push(w);
-          if (w === v) break;
-        }
-        sccs.push(comp);
-      }
-    }
-
+    // Explicit DFS frames keep long dependency chains off the browser call stack.
+    const frames = [];
     for (const id of ids) {
-      if (!indexMap.has(id)) strongconnect(id);
+      if (indexMap.has(id)) continue;
+      frames.push({ id, next: 0 });
+      while (frames.length) {
+        const frame = frames[frames.length - 1];
+        const v = frame.id;
+        if (frame.next === 0) {
+          indexMap.set(v, idx);
+          lowlink.set(v, idx++);
+          stack.push(v);
+          onStack.add(v);
+        }
+
+        const children = adj.get(v);
+        if (frame.next < children.length) {
+          const w = children[frame.next++];
+          if (!indexMap.has(w)) {
+            frames.push({ id: w, next: 0 });
+          } else if (onStack.has(w)) {
+            lowlink.set(v, Math.min(lowlink.get(v), indexMap.get(w)));
+          }
+          continue;
+        }
+
+        frames.pop();
+        if (frames.length) {
+          const parent = frames[frames.length - 1].id;
+          lowlink.set(parent, Math.min(lowlink.get(parent), lowlink.get(v)));
+        }
+        if (lowlink.get(v) === indexMap.get(v)) {
+          const comp = [];
+          let member;
+          do {
+            member = stack.pop();
+            onStack.delete(member);
+            comp.push(member);
+          } while (member !== v);
+          sccs.push(comp);
+        }
+      }
     }
 
     const nodeScc = new Map();
@@ -79,26 +91,50 @@ const ArchModel = (() => {
     return { sccs, nodeScc, inCycle, cycles };
   }
 
-  function computePropagationCost(ids, edges) {
-    const n = ids.length;
-    if (n === 0) return 0;
-    const adj = directedAdjacency(ids, edges);
+  function computePropagationCost(ids, edges, components = computeTarjanScc(ids, edges)) {
+    if (!ids.length) return 0;
+    const { sccs, nodeScc } = components;
+    const dependencies = sccs.map(() => []);
+    for (const edge of edges) {
+      const from = nodeScc.get(edge.from);
+      const to = nodeScc.get(edge.to);
+      if (from != null && to != null && from !== to) dependencies[from].push(to);
+    }
+
+    // Tarjan emits dependencies first. All members of an SCC share one reachability count.
+    const reachable = new Uint32Array(sccs.length);
+    const first = new Uint32Array(sccs.length);
+    const visited = new Uint32Array(sccs.length);
+    const stack = [];
     let ccd = 0;
-    for (const start of ids) {
-      const seen = new Set([start]);
-      const q = [start];
-      for (let index = 0; index < q.length; index++) {
-        const cur = q[index];
-        for (const nxt of adj.get(cur) || []) {
-          if (!seen.has(nxt)) {
-            seen.add(nxt);
-            q.push(nxt);
+    for (let id = 0; id < sccs.length; id++) {
+      const weight = sccs[id].length;
+      let count = weight;
+      const targets = dependencies[id];
+      first[id] = id;
+      if (targets.length) {
+        targets.sort((a, b) => a - b);
+        const last = targets[targets.length - 1];
+        if (last + 1 === id) first[id] = first[last];
+        // Reuse a chain's total if its last component already reaches every other target.
+        if (targets[0] >= first[last]) {
+          count += reachable[last];
+        } else {
+          stack.push(id);
+          while (stack.length) {
+            for (const next of dependencies[stack.pop()]) {
+              if (visited[next] === id) continue;
+              visited[next] = id;
+              count += sccs[next].length;
+              stack.push(next);
+            }
           }
         }
       }
-      ccd += seen.size;
+      reachable[id] = count;
+      ccd += weight * count;
     }
-    return ccd / (n * n);
+    return ccd / (ids.length * ids.length);
   }
 
   const HOTSPOT_THRESHOLD = 0.30;
@@ -313,7 +349,7 @@ const ArchModel = (() => {
       const iT = modInst.get(e.to);
       if (exceedsTolerance(iF, iT, tol)) sdpCount++;
     }
-    const propCost = computePropagationCost(modIds, modEdgesArr);
+    const propCost = computePropagationCost(modIds, modEdgesArr, modScc);
 
     return {
       nodes,

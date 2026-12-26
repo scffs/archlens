@@ -8,6 +8,11 @@ if (ArchModel.computePropagationCost(nodes, edges) !== 0.75) {
 if (ArchModel.computeTarjanScc(nodes, edges).inCycle.size !== 0) {
   throw new Error('A one-way dependency must remain acyclic.');
 }
+const chain = Array.from({length: 20000}, (_, i) => String(i));
+const links = chain.slice(1).map((to, i) => ({from: chain[i], to}));
+if (ArchModel.computeTarjanScc(chain, links).inCycle.size !== 0) {
+  throw new Error('Deep dependency chains must remain acyclic.');
+}
 `;
 const stdin = new TextEncoder().encode(model + '\n' + smoke);
 for (const [runtime, command] of [
