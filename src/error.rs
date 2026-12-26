@@ -7,6 +7,9 @@ pub enum ArchLensError {
     #[error("root path does not exist or is not accessible: {0}")]
     InvalidRoot(PathBuf),
 
+    #[error("failed to scan repository: {0}")]
+    Scan(#[from] ignore::Error),
+
     #[error("failed to read file {path}: {source}")]
     Io {
         path: PathBuf,

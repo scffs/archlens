@@ -92,6 +92,9 @@ impl ProjectIndex {
         let walker = WalkBuilder::new(root)
             .standard_filters(true)
             .hidden(true)
+            .filter_entry(|entry| {
+                !matches!(entry.file_name().to_str(), Some("node_modules" | "target"))
+            })
             .build();
 
         for entry_result in walker {
@@ -106,16 +109,7 @@ impl ProjectIndex {
                 continue;
             };
 
-            let rel_path = normalize_rel_path(root, path);
-            if rel_path.contains("/node_modules/")
-                || rel_path.starts_with("node_modules/")
-                || rel_path.contains("/target/")
-                || rel_path.starts_with("target/")
-            {
-                continue;
-            }
-            let dir = parent_dir(&rel_path);
-
+            let dir = normalize_rel_path(root, path.parent().unwrap_or(root));
             match file_name {
                 "Cargo.toml" => {
                     if let Some((manifest, crate_info)) =
