@@ -630,7 +630,9 @@ fn collect_dynamic_imports(
             || (func.kind() == "identifier" && node_text(func, source) == "require");
         if is_dynamic
             && let Some(args) = node.child_by_field_name("arguments")
-            && let Some(first_arg) = args.named_child(0)
+            && let Some(first_arg) = args
+                .named_children(&mut args.walk())
+                .find(|arg| !arg.is_extra())
             && (first_arg.kind() == "string" || first_arg.kind() == "template_string")
         {
             let spec = unquote(node_text(first_arg, source));
