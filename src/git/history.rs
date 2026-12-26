@@ -35,11 +35,8 @@ impl HistoryLog {
             String::new()
         };
 
-        let mut cmd = Command::new("git");
-        cmd.arg("--literal-pathspecs")
-            .arg("-C")
-            .arg(&canonical_top)
-            .arg("log")
+        let mut cmd = repository_git(&canonical_top);
+        cmd.arg("log")
             .arg("--no-merges")
             .arg("--no-show-signature")
             .arg(format!("--since={lookback_days}.days.ago"))
@@ -105,10 +102,30 @@ fn parse_number<T: Default + FromStr>(bytes: &[u8]) -> T {
         .unwrap_or_default()
 }
 
+fn repository_git(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    // Hook-local paths bind Git to the caller's repository even when -C
+    // points at a different checkout or a subproject.
+    for name in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_PREFIX",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+    ] {
+        command.env_remove(name);
+    }
+    command.args(["--literal-pathspecs", "-C"]).arg(root);
+    command
+}
+
 fn git_toplevel(root: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let output = repository_git(root)
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .ok()?;

@@ -370,3 +370,37 @@ fn temporal_coupling_keeps_a_link_at_the_minimum_strength() {
     );
     assert!((pair.strength - 0.35).abs() < f64::EPSILON);
 }
+
+#[test]
+fn cli_history_uses_the_analyzed_subproject_even_when_called_by_a_git_hook() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let project = root.join("app");
+    fs::create_dir(&project).unwrap();
+    git(root, &["init", "--quiet"]);
+    fs::write(project.join("index.ts"), "export const x = 1;").unwrap();
+    git(root, &["add", "--", "app"]);
+    git(root, &["commit", "--quiet", "-m", "app change"]);
+    fs::write(root.join("other.ts"), "export const x = 2;").unwrap();
+    git(root, &["add", "--", "other.ts"]);
+    git(root, &["commit", "--quiet", "-m", "other change"]);
+
+    let snapshot = root.join("report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_archlens"))
+        .current_dir(root)
+        .env("GIT_DIR", root.join(".git"))
+        .env("GIT_PREFIX", "app/")
+        .arg("analyze")
+        .arg(&project)
+        .args(["--quiet", "--json"])
+        .arg(&snapshot)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = archlens::report::json::load_report_json(&snapshot).unwrap();
+    let history = report.git.expect("analyzed subproject history");
+    assert_eq!((history.commits_analyzed, history.active_files), (1, 1));
+    let metrics = report.file_graph.files[0].git.as_ref().unwrap();
+    assert_eq!(metrics.top_author, "Alice");
+    assert_eq!(metrics.commits, 1);
+}
