@@ -90,3 +90,24 @@ fn folder_report_aggregates_git_activity_and_marks_active_pain_at_the_cutoff() {
     assert_eq!(entry.zone, ArchitectureZone::MainSequence);
     assert!(!entry.active_pain);
 }
+
+#[test]
+fn single_file_views_preserve_shared_ownership() {
+    let root = Path::new(".");
+    let graph = FileGraph {
+        files: vec![file_with_history(
+            "core/port.rs",
+            4,
+            (5, 1),
+            0.3,
+            ("Alice", 0.5),
+        )],
+        edges: Vec::new(),
+    };
+    let report = analyze_file_graph(root, &graph, &AnalysisConfig::new(root)).unwrap();
+    for view in &report.views {
+        let node = &view.nodes[0];
+        assert_eq!(node.top_author, "Alice", "{}", view.id);
+        assert_eq!(node.top_author_share, 0.5, "{}", view.id);
+    }
+}

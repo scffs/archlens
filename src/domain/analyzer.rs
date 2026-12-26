@@ -138,7 +138,11 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
         }
         file_paths.sort();
 
-        let (top_author, top_author_share) = if author_weight.is_empty() {
+        let (top_author, top_author_share) = if let [only] = file_indices.as_slice()
+            && let Some(history) = &graph.files[*only].git
+        {
+            (history.top_author.clone(), history.top_author_share)
+        } else if author_weight.is_empty() {
             (String::new(), 0.0)
         } else {
             let total_w: f64 = author_weight.values().sum();
