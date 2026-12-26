@@ -745,6 +745,10 @@ fn baseline_diff_returns_none_when_baseline_lacks_matching_view() {
         "explicit 'components' view is absent in baseline"
     );
     assert!(
+        compute_baseline_diff(&current, &baseline, Some("components")).is_none(),
+        "the current report must not substitute a different view"
+    );
+    assert!(
         compute_baseline_diff(&baseline, &current, Some("modules")).is_some(),
         "shared 'modules' view should still diff cleanly"
     );

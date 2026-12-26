@@ -39,7 +39,7 @@ cargo install --git https://github.com/scffs/archlens
 archlens analyze /path/to/repo --html report.html --json snapshot.json
 
 # Compare current branch against a saved baseline snapshot
-archlens analyze /path/to/repo --baseline base.json --html diff-report.html
+archlens analyze /path/to/repo --baseline base.json --fail-on-regression --html diff-report.html
 archlens diff base.json snapshot.json --fail-on-regression
 
 # Run as a CI architectural gate
@@ -52,6 +52,12 @@ archlens unused-reexports /path/to/repo --json
 # Create a starter archlens.toml (layers, rules, git lookback, thresholds, unused_reexports)
 archlens init /path/to/repo
 ```
+
+With `--baseline`, analysis compares the selected `--view` or the current report’s default view.
+Both snapshots must contain that view. If either lacks it, `analyze` and `diff` exit with code 2.
+On either command, `--fail-on-regression` returns code 1 for a new cycle or a new rule violation.
+Existing issues can remain in the baseline. Analysis still writes the requested reports and
+applies any configured thresholds.
 
 ## Unused re-exports
 

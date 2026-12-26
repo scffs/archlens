@@ -34,6 +34,9 @@ pub enum ArchLensError {
         message: String,
     },
 
+    #[error("cannot compare view '{0}'. Choose a --view present in both reports")]
+    MissingComparisonView(String),
+
     #[error("failed to serialize report: {0}")]
     Serialize(#[from] serde_json::Error),
 }

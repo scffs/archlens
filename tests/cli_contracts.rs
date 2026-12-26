@@ -95,15 +95,42 @@ fn diff_gate_detects_new_cycles_and_rule_violations_independently() {
     };
 
     let baseline = snapshot("base.json");
+    let checked = root.join("checked.json");
+    let analyze = |base: &std::path::Path, enforce: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_archlens"));
+        command
+            .arg("analyze")
+            .arg(root)
+            .args(["--no-git", "--quiet", "--view", "files", "--baseline"])
+            .arg(base)
+            .arg("--json")
+            .arg(&checked);
+        if enforce {
+            command.arg("--fail-on-regression");
+        }
+        command.output().expect("compare during analysis")
+    };
+    assert!(analyze(&baseline, true).status.success());
     fs::write(root.join("b.ts"), "import './a';\n").expect("introduce cycle");
     let with_cycle = snapshot("cycle.json");
+    assert!(analyze(&baseline, false).status.success());
+    assert_eq!(analyze(&baseline, true).status.code(), Some(1));
+    let report = archlens::report::json::load_report_json(&checked).unwrap();
+    let diff = report.baseline_diff.expect("delta even on failure");
+    assert_eq!(diff.baseline_view, "files");
+    assert_eq!(diff.new_cycles, [["a.ts", "b.ts"]]);
+    assert!(analyze(&with_cycle, true).status.success());
+
     fs::write(root.join("b.ts"), "export const b = 1;\n").expect("remove cycle");
+    assert!(analyze(&with_cycle, true).status.success());
     fs::write(
         root.join("archlens.toml"),
         "[[rules]]\nname = 'a-must-not-import-b'\nkind = 'forbid'\nfrom = ['a.ts']\nto = ['b.ts']\n",
     )
     .expect("add rule");
     let with_rule_violation = snapshot("rule.json");
+    assert_eq!(analyze(&baseline, true).status.code(), Some(1));
+    assert!(analyze(&with_rule_violation, true).status.success());
 
     let diff = |current: &std::path::Path, enforce: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_archlens"));
@@ -197,4 +224,56 @@ fn analyze_applies_cli_filters_and_announces_the_html_report() {
         .map(|file| file.path.as_str())
         .collect();
     assert_eq!(paths, ["keep.rs"]);
+}
+
+#[test]
+fn baseline_checks_require_both_reports_to_contain_the_selected_view() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let baseline = root.join("before.json");
+    let current = root.join("after.json");
+    fs::write(root.join("api.ts"), "export class API {}").unwrap();
+    let mut analyze = Command::new(env!("CARGO_BIN_EXE_archlens"));
+    analyze
+        .arg("analyze")
+        .arg(root)
+        .args(["--quiet", "--no-git", "--json"])
+        .arg(&baseline);
+    assert!(analyze.output().unwrap().status.success());
+    fs::write(
+        root.join("archlens.toml"),
+        "[[components]]\nname = 'api'\npatterns = ['api.ts']\n",
+    )
+    .unwrap();
+    let mut analyze = Command::new(env!("CARGO_BIN_EXE_archlens"));
+    analyze
+        .arg("analyze")
+        .arg(root)
+        .args(["--quiet", "--no-git", "--json"])
+        .arg(&current);
+    assert!(analyze.output().unwrap().status.success());
+    let mut diff = Command::new(env!("CARGO_BIN_EXE_archlens"));
+    diff.arg("diff")
+        .arg(&baseline)
+        .arg(&current)
+        .arg("--fail-on-regression");
+    let mut reverse = Command::new(env!("CARGO_BIN_EXE_archlens"));
+    reverse
+        .arg("diff")
+        .arg(&current)
+        .arg(&baseline)
+        .args(["--view", "components"]);
+    let missing_baseline = analyze.arg("--fail-on-regression").output().unwrap();
+    assert_eq!(missing_baseline.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing_baseline.stderr).contains("--baseline"));
+    analyze.arg("--baseline").arg(&baseline);
+    for cmd in [&mut analyze, &mut diff, &mut reverse] {
+        let result = cmd.output().unwrap();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("components"));
+    }
+    for cmd in [&mut analyze, &mut diff] {
+        let result = cmd.args(["--view", "modules"]).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
 }
