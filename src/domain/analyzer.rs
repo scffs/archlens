@@ -51,8 +51,6 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
     let mut internal_edges = vec![0usize; n];
     let mut external_dependents: Vec<HashSet<&str>> = vec![HashSet::new(); n];
     let mut external_dependencies: Vec<HashSet<&str>> = vec![HashSet::new(); n];
-    let mut comp_dependents: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-    let mut comp_dependencies: Vec<HashSet<usize>> = vec![HashSet::new(); n];
     let mut incident_total = vec![0usize; n];
     let mut incident_dip = vec![0usize; n];
     let mut agg_edges: BTreeMap<(usize, usize), Vec<DetailedFileEdge>> = BTreeMap::new();
@@ -76,8 +74,6 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
         } else {
             external_dependents[v].insert(edge.from.as_str());
             external_dependencies[u].insert(edge.to.as_str());
-            comp_dependents[v].insert(u);
-            comp_dependencies[u].insert(v);
             incident_total[u] += 1;
             incident_total[v] += 1;
             if edge.is_dip {
@@ -213,8 +209,8 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
             symbols,
             afferent_coupling: ca,
             efferent_coupling: ce,
-            component_fan_in: comp_dependents[i].len(),
-            component_fan_out: comp_dependencies[i].len(),
+            component_fan_in: 0,
+            component_fan_out: 0,
             external_dep_count: ext_deps.len(),
             internal_edges: internal_edges[i],
             cohesion,
@@ -240,6 +236,9 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
     let mut view_rule_violation_edges = 0usize;
 
     for ((u, v), mut details) in agg_edges {
+        // Each directed component pair occurs once, regardless of its file count.
+        nodes[u].component_fan_out += 1;
+        nodes[v].component_fan_in += 1;
         let weight = details.len();
         let is_cycle_edge = node_scc[u] == node_scc[v];
         let dip_weight = details.iter().filter(|d| d.is_dip).count();

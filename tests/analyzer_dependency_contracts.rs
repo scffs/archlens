@@ -64,6 +64,10 @@ fn projected_dependencies_keep_counts_and_distinguish_type_only_edges() {
     assert_eq!((client.component_fan_in, client.component_fan_out), (1, 1));
     assert_eq!(service.afferent_coupling, 3);
     assert_eq!(service.efferent_coupling, 1);
+    assert_eq!(
+        (service.component_fan_in, service.component_fan_out),
+        (2, 1)
+    );
     assert_eq!(client.internal_edges, 1);
     assert_eq!(client.cohesion, 1.0);
     assert_eq!(client.dip_ratio, 0.25);
