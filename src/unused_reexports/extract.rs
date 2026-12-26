@@ -50,6 +50,8 @@ pub(super) struct JsReexportRef {
 #[derive(Debug, Default)]
 pub(super) struct FileExtraction {
     pub reexports: Vec<ReExportItem>,
+    pub inline_modules: HashMap<Vec<String>, HashSet<String>>,
+    pub test_modules: Vec<String>,
     pub rust_refs: Vec<RustRef>,
     pub js_imports: Vec<JsImportRef>,
     pub js_reexports: Vec<JsReexportRef>,
@@ -134,18 +136,22 @@ fn walk_rust_items(
                 collect_rust_use(child, rel_path, source, mod_stack, child_in_cfg_test, out);
             }
             "mod_item" => {
+                let Some(name) = child.child_by_field_name("name") else {
+                    continue;
+                };
+                let name = node_text(name, source).trim();
                 if let Some(body) = child.child_by_field_name("body") {
-                    let mod_name = child
-                        .child_by_field_name("name")
-                        .map_or_default(|n| node_text(n, source).trim().to_string());
-                    let pushed = !mod_name.is_empty();
-                    if pushed {
-                        mod_stack.push(mod_name);
-                    }
+                    out.inline_modules
+                        .entry(mod_stack.clone())
+                        .or_default()
+                        .insert(name.to_owned());
+                    mod_stack.push(name.to_owned());
                     walk_rust_items(body, rel_path, source, mod_stack, child_in_cfg_test, out);
-                    if pushed {
-                        mod_stack.pop();
-                    }
+                    mod_stack.pop();
+                } else if child_in_cfg_test {
+                    mod_stack.push(name.to_owned());
+                    out.test_modules.push(mod_stack.join("/"));
+                    mod_stack.pop();
                 }
             }
             _ => {
@@ -171,9 +177,10 @@ fn collect_rust_body(
         "scoped_identifier" | "scoped_type_identifier" => {
             let mut segs = Vec::new();
             collect_path_segments(node, source, &mut segs);
-            // Record bare identifiers for local usage tracking.
-            for seg in &segs {
-                record_local_ident(out, mod_stack, seg);
+            // Only the leading name is looked up locally. A qualified suffix can
+            // name a different item with the same spelling in a child module.
+            if let Some(first) = segs.first() {
+                record_local_ident(out, mod_stack, first);
             }
             if segs.len() >= 2 {
                 if let Some(first) = segs.first().map(String::as_str)

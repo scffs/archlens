@@ -53,7 +53,7 @@ impl<'a> BuiltinResolvers<'a> {
         }
     }
 
-    pub(crate) fn for_file(&self, file: &ParsedFile) -> &dyn ImportResolver {
+    pub(crate) fn for_language(&self, language: Language) -> &dyn ImportResolver {
         const RUST: BuiltinResolver = BuiltinResolver {
             resolve: rust::resolve_rust_import,
             reexport: Some(rust::resolve_rust_import_direct),
@@ -72,7 +72,7 @@ impl<'a> BuiltinResolvers<'a> {
             test_files: None,
         };
 
-        match file.language {
+        match language {
             Language::Rust => &RUST,
             Language::TypeScript | Language::JavaScript | Language::Vue => &self.javascript,
             Language::Python => &PYTHON,

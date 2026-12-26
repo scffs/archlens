@@ -16,7 +16,6 @@ use crate::config::AnalysisConfig;
 use crate::domain::model::{ImportKind, RawImport};
 use crate::error::{ArchLensError, Result};
 use crate::language::Language;
-use crate::parser;
 use crate::paths::build_glob_set;
 use crate::resolver::{BuiltinResolvers, ImportResolver, ProjectIndex, ResolveOutcome, rust};
 use crate::scanner;
@@ -40,6 +39,16 @@ struct ModuleKey {
 enum ReexportTarget {
     Symbol(SymbolKey),
     Wildcard(ModuleKey),
+}
+
+impl ReExportItem {
+    fn key(&self) -> SymbolKey {
+        SymbolKey {
+            file: self.file.clone(),
+            mod_path: self.module_path.clone(),
+            symbol: self.symbol.clone(),
+        }
+    }
 }
 
 type ModuleTarget = (String, Vec<String>);
@@ -116,13 +125,23 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
     let mut scan_config = config.clone();
     scan_config.include_tests = true;
 
-    let scanned = scanner::scan_repository(&scan_config)?;
+    let scanned = scanner::scan_repository_with(&scan_config, |ext| {
+        Language::from_extension(ext)
+            .filter(|lang| !matches!(lang, Language::Python | Language::Go))
+    })?;
     let entry_points = build_glob_set(&config.unused_reexports.entry_points)?;
     let ignored = build_glob_set(&config.unused_reexports.ignore)?;
-
-    let mut parsed_files = Vec::with_capacity(scanned.len());
-    let mut extractions: Vec<(String, Language, FileExtraction)> =
-        Vec::with_capacity(scanned.len());
+    let index = ProjectIndex::from_paths(
+        &config.root,
+        scanned
+            .iter()
+            .map(|file| (file.rel_path.as_str(), file.language)),
+    );
+    let resolvers = BuiltinResolvers::new(&config.root);
+    let mut graph = UsageGraph::default();
+    let mut test_files = HashSet::new();
+    let mut reexports = Vec::new();
+    let mut reexports_by_module: HashMap<ModuleKey, Vec<SymbolKey>> = HashMap::new();
 
     for file in &scanned {
         let source =
@@ -130,80 +149,68 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
                 path: file.abs_path.clone(),
                 source,
             })?;
-        let parsed = parser::parse_source(&file.rel_path, &source, file.language, true)?;
-        parsed_files.push(parsed);
-
-        let extracted = extract_file(&file.rel_path, &source, file.language)?;
-        extractions.push((file.rel_path.clone(), file.language, extracted));
-    }
-
-    let index = ProjectIndex::build(&config.root, &parsed_files);
-    let resolvers = BuiltinResolvers::new(&config.root);
-
-    let mut graph = UsageGraph::default();
-
-    for (parsed_file, (caller_path, lang, extraction)) in parsed_files.iter().zip(&extractions) {
-        match lang {
+        let caller = &file.rel_path;
+        let extraction = extract_file(caller, &source, file.language)?;
+        match file.language {
             Language::Rust => {
-                collect_rust_usages(&index, caller_path, extraction, &mut graph);
+                for name in &extraction.test_modules {
+                    test_files.extend(rust::collect_cfg_test_mod_files(
+                        &index.known_files,
+                        caller,
+                        name,
+                    ));
+                }
+                collect_rust_usages(&index, caller, &extraction, &mut graph);
             }
             Language::TypeScript | Language::JavaScript | Language::Vue => {
-                let resolver = resolvers.for_file(parsed_file);
-                collect_js_ts_usages(&index, resolver, caller_path, extraction, &mut graph);
+                let resolver = resolvers.for_language(file.language);
+                collect_js_ts_usages(&index, resolver, caller, &extraction, &mut graph);
             }
-            Language::Python | Language::Go => {}
+            Language::Python | Language::Go => continue,
         }
+
+        for item in &extraction.reexports {
+            if has_local_identifier_use(item, &extraction) {
+                graph.used_symbols.insert(item.key());
+            }
+        }
+        reexports.extend(extraction.reexports);
     }
 
-    let mut reexports_by_module: HashMap<ModuleKey, Vec<SymbolKey>> = HashMap::new();
-    for (file_path, _, extraction) in &extractions {
-        let is_root_file = entry_points.is_match(file_path) || ignored.is_match(file_path);
-        for item in &extraction.reexports {
-            let sym_key = SymbolKey {
-                file: item.file.clone(),
-                mod_path: item.module_path.clone(),
-                symbol: item.symbol.clone(),
-            };
-            let mod_key = ModuleKey {
-                file: item.file.clone(),
-                mod_path: item.module_path.clone(),
-            };
-            reexports_by_module
-                .entry(mod_key)
-                .or_default()
-                .push(sym_key.clone());
-
-            if is_root_file || has_local_identifier_use(item, extraction) {
-                graph.used_symbols.insert(sym_key);
-            }
+    // A test module can be declared in a file scanned after the module itself.
+    let mut candidates = Vec::new();
+    for item in reexports {
+        let key = item.key();
+        let module = ModuleKey {
+            file: item.file.clone(),
+            mod_path: item.module_path.clone(),
+        };
+        reexports_by_module
+            .entry(module)
+            .or_default()
+            .push(key.clone());
+        if test_files.contains(&item.file)
+            || entry_points.is_match(&item.file)
+            || ignored.is_match(&item.file)
+        {
+            graph.used_symbols.insert(key);
+        } else {
+            candidates.push((key, item));
         }
     }
 
     propagate_usages(&mut graph, &reexports_by_module);
 
-    let mut reexports_checked = 0usize;
+    let reexports_checked = candidates.len();
     let mut unused = Vec::new();
-
-    for (file_path, _, extraction) in &extractions {
-        if entry_points.is_match(file_path) || ignored.is_match(file_path) {
-            continue;
-        }
-        for item in &extraction.reexports {
-            reexports_checked += 1;
-            let key = SymbolKey {
-                file: item.file.clone(),
-                mod_path: item.module_path.clone(),
-                symbol: item.symbol.clone(),
-            };
-            if graph.used_symbols.contains(&key) {
-                continue;
-            }
+    for (key, item) in candidates {
+        if !graph.used_symbols.contains(&key) {
             unused.push(UnusedReexport {
-                file: item.file.clone(),
+                file: item.file,
                 line: item.line,
-                symbol: item.symbol.clone(),
-                specifier: item.specifier.clone(),
-                module_path: item.module_path.clone(),
+                symbol: item.symbol,
+                specifier: item.specifier,
+                module_path: item.module_path,
             });
         }
     }
@@ -279,7 +286,22 @@ fn resolve_rust_ref_with_mod_path(
     caller_path: &str,
     in_mod_path: &[String],
     specifier: &str,
+    inline_modules: &HashMap<Vec<String>, HashSet<String>>,
 ) -> Option<(String, Vec<String>, bool)> {
+    let first = specifier
+        .split_once("::")
+        .map_or(specifier, |(name, _)| name);
+    if inline_modules
+        .get(in_mod_path)
+        .is_some_and(|children| children.contains(first))
+    {
+        let prefix = std::iter::once("self").chain(in_mod_path.iter().map(String::as_str));
+        let path = prefix
+            .chain(std::iter::once(specifier))
+            .collect::<Vec<_>>()
+            .join("::");
+        return rust::resolve_rust_import_with_tail(index, caller_path, &path);
+    }
     if !in_mod_path.is_empty() {
         let segments: Vec<&str> = specifier.split("::").filter(|s| !s.is_empty()).collect();
 
@@ -331,9 +353,13 @@ fn collect_rust_usages(
     let mut local_module_bindings: LocalModuleBindings = HashMap::new();
 
     for r in &extraction.rust_refs {
-        let Some((target_file, tail_owned, is_wildcard)) =
-            resolve_rust_ref_with_mod_path(index, caller_path, &r.in_mod_path, &r.specifier)
-        else {
+        let Some((target_file, tail_owned, is_wildcard)) = resolve_rust_ref_with_mod_path(
+            index,
+            caller_path,
+            &r.in_mod_path,
+            &r.specifier,
+            &extraction.inline_modules,
+        ) else {
             continue;
         };
 
@@ -373,9 +399,6 @@ fn collect_rust_usages(
             }
         } else {
             for i in 0..tail_owned.len() {
-                if target_file == caller_path && &tail_owned[..i] == r.in_mod_path.as_slice() {
-                    continue;
-                }
                 graph.mark_symbol(
                     target_file.clone(),
                     tail_owned[..i].to_vec(),

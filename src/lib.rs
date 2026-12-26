@@ -78,7 +78,7 @@ pub fn analyze_with_plugins(
         |file| {
             plugins
                 .resolver(file)
-                .unwrap_or_else(|| resolvers.for_file(file))
+                .unwrap_or_else(|| resolvers.for_language(file.language))
         },
     );
 

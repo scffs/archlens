@@ -40,7 +40,7 @@ pub fn resolve_file_graph(
         parsed_files,
         include_mod_decls,
         include_tests,
-        |file| resolvers.for_file(file),
+        |file| resolvers.for_language(file.language),
     )
 }
 

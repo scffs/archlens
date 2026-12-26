@@ -14,7 +14,9 @@ impl ProjectIndex {
     /// Build a repository index from `root` and the list of parsed source files.
     pub fn build(root: &Path, parsed_files: &[ParsedFile]) -> Self {
         let resolvers = BuiltinResolvers::new(root);
-        Self::build_for_files(root, parsed_files.iter(), |file| resolvers.for_file(file))
+        Self::build_for_files(root, parsed_files.iter(), |file| {
+            resolvers.for_language(file.language)
+        })
     }
 
     pub(super) fn build_for_files<'a, 'r>(
@@ -22,18 +24,15 @@ impl ProjectIndex {
         parsed_files: impl Iterator<Item = &'a ParsedFile> + Clone,
         resolver_for: impl Fn(&ParsedFile) -> &'r dyn ImportResolver,
     ) -> Self {
-        let mut index = Self::default();
+        let mut index = Self::from_paths(
+            root,
+            parsed_files
+                .clone()
+                .map(|file| (file.path.as_str(), file.language)),
+        );
         let mut rust_aliased_reexports: HashMap<String, Vec<AliasedReExport>> = HashMap::new();
 
         for pf in parsed_files.clone() {
-            index.known_files.insert(pf.path.clone());
-            let dir = parent_dir(&pf.path);
-            index
-                .dir_files
-                .entry(dir)
-                .or_default()
-                .push(pf.path.clone());
-
             let mut decl_set: HashSet<String> =
                 pf.declarations.iter().map(|d| d.name.clone()).collect();
             if pf.language == Language::Rust
@@ -54,12 +53,40 @@ impl ProjectIndex {
             index.file_decls.insert(pf.path.clone(), decl_set);
             index.abstract_decls.insert(pf.path.clone(), abs_set);
         }
+        // Populate re-export index for Rust (`pub use`) and TS/JS (`export ... from`).
+        index.build_reexport_table(parsed_files, resolver_for, &rust_aliased_reexports);
+
+        index
+    }
+
+    /// Build just the path and manifest information needed to resolve direct imports.
+    pub(crate) fn from_paths<'a>(
+        root: &Path,
+        files: impl Iterator<Item = (&'a str, Language)>,
+    ) -> Self {
+        let mut index = Self::default();
+        let mut py_roots = BTreeSet::new();
+        py_roots.insert(String::new());
+        for (path, language) in files {
+            index.known_files.insert(path.to_owned());
+            index
+                .dir_files
+                .entry(parent_dir(path))
+                .or_default()
+                .push(path.to_owned());
+            if language == Language::Python {
+                if let Some(idx) = path.find("/src/") {
+                    py_roots.insert(path[..idx + 4].to_string());
+                } else if path.starts_with("src/") {
+                    py_roots.insert("src".to_string());
+                }
+            }
+        }
+
         for files in index.dir_files.values_mut() {
             files.sort();
         }
 
-        let mut py_roots = BTreeSet::new();
-        py_roots.insert(String::new());
         let mut tsconfig_entries = Vec::new();
 
         let walker = WalkBuilder::new(root)
@@ -130,16 +157,6 @@ impl ProjectIndex {
             }
         }
 
-        for pf in parsed_files.clone() {
-            if pf.language == Language::Python {
-                if let Some(idx) = pf.path.find("/src/") {
-                    py_roots.insert(pf.path[..idx + 4].to_string());
-                } else if pf.path.starts_with("src/") {
-                    py_roots.insert("src".to_string());
-                }
-            }
-        }
-
         index.packages.sort_by(|a, b| {
             b.dir
                 .len()
@@ -167,9 +184,6 @@ impl ProjectIndex {
             .go_modules
             .sort_by_key(|m| std::cmp::Reverse(m.module_path.len()));
         index.python_roots = py_roots.into_iter().collect();
-
-        // Populate re-export index for Rust (`pub use`) and TS/JS (`export ... from`).
-        index.build_reexport_table(parsed_files, resolver_for, &rust_aliased_reexports);
 
         index
     }
