@@ -191,6 +191,26 @@ impl AnalysisConfig {
         }
     }
 
+    /// Validate the effective analysis settings after any command-line overrides.
+    pub(crate) fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("main_sequence_band", Some(self.main_sequence_band)),
+            ("sdp_tolerance", Some(self.sdp_tolerance)),
+            ("thresholds.max_distance", self.thresholds.max_distance),
+            (
+                "thresholds.max_propagation_cost",
+                self.thresholds.max_propagation_cost,
+            ),
+        ] {
+            if let Some(value) = value
+                && !(0.0..=1.0).contains(&value)
+            {
+                return Err(ArchLensError::InvalidFraction { name, value });
+            }
+        }
+        Ok(())
+    }
+
     /// Load configuration from a TOML file (`archlens.toml`) and bind it to `root`.
     pub fn from_toml_file(path: &Path, root: impl Into<PathBuf>) -> Result<Self> {
         let raw = std::fs::read_to_string(path).map_err(|source| ArchLensError::Io {

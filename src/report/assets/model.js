@@ -104,15 +104,19 @@ const ArchModel = (() => {
   const HOTSPOT_THRESHOLD = 0.30;
   const mainSequenceBand = report => report?.main_sequence_band ?? 0.30;
   const sdpTolerance = report => report?.sdp_tolerance ?? 0.05;
-  const computeInstability = (ca, ce) => ca + ce === 0 ? null : ce / (ca + ce);
+  // Use the same precision as saved snapshots for all threshold comparisons.
+  const round4 = value => Math.round(value * 10000) / 10000;
+  const computeInstability = (ca, ce) => ca + ce === 0 ? null : round4(ce / (ca + ce));
+  const exceedsTolerance = (from, to, tolerance) =>
+    from != null && to != null && round4(to - from) > tolerance;
 
   function nodeMetrics(node, ca, ce, band, inCycle = false) {
     const instability = computeInstability(ca, ce);
     const totalSyms = node.abstractCount + node.concreteCount;
-    const abstractness = totalSyms === 0 ? null : node.abstractCount / totalSyms;
+    const abstractness = totalSyms === 0 ? null : round4(node.abstractCount / totalSyms);
     const distance =
       instability != null && abstractness != null
-        ? Math.abs(abstractness + instability - 1.0)
+        ? round4(Math.abs(abstractness + instability - 1.0))
         : null;
 
     let zone = 'isolated';
@@ -301,7 +305,7 @@ const ArchModel = (() => {
     for (const e of modEdgesArr) {
       const iF = modInst.get(e.from);
       const iT = modInst.get(e.to);
-      if (iF != null && iT != null && iT - iF > tol) sdpCount++;
+      if (exceedsTolerance(iF, iT, tol)) sdpCount++;
     }
     const propCost = computePropagationCost(modIds, modEdgesArr);
 
@@ -487,9 +491,7 @@ const ArchModel = (() => {
         !isAllCut &&
         mFrom &&
         mTo &&
-        mFrom.instability != null &&
-        mTo.instability != null &&
-        mTo.instability - mFrom.instability > tol;
+        exceedsTolerance(mFrom.instability, mTo.instability, tol);
       const isDipOnly = e.weight > 0 && e.dipWeight === e.weight;
       return {
         ...e,

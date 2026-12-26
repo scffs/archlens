@@ -125,11 +125,11 @@ struct AnalyzeArgs {
     #[arg(long)]
     git_days: Option<u32>,
 
-    /// Main Sequence band width (default 0.30).
+    /// Main Sequence band width between 0 and 1 (default 0.30).
     #[arg(long)]
     band: Option<f64>,
 
-    /// Minimum instability delta to flag an SDP violation (default 0.05).
+    /// Allowed instability delta between 0 and 1 (default 0.05).
     #[arg(long)]
     sdp_tolerance: Option<f64>,
 

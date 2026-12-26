@@ -245,3 +245,34 @@ fn cycle_threshold_truncates_preview_to_three_and_distance_ignores_isolated_node
         "isolated node should not fail max_distance: {distance_violations:?}"
     );
 }
+
+#[test]
+fn sdp_checks_use_the_reported_delta_at_the_tolerance_boundary() {
+    let dir = TempDir::new().unwrap();
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    for (name, imports) in [
+        ("a", "import './b'; import './c'; import './d';"),
+        (
+            "b",
+            "import './a'; import './c'; import './d'; import './e';",
+        ),
+        ("c", ""),
+        ("d", ""),
+        ("e", ""),
+    ] {
+        fs::write(dir.path().join(format!("{name}.ts")), imports).unwrap();
+    }
+    for (tolerance, expected) in [(0.0499, 1), (0.05, 0), (0.0501, 0)] {
+        config.sdp_tolerance = tolerance;
+        let report = analyze(&config).unwrap();
+        let view = report.view("files").unwrap();
+        assert_eq!(view.sdp_violations.len(), expected, "{tolerance}");
+        let edge = view
+            .edges
+            .iter()
+            .find(|edge| edge.from == "a.ts" && edge.to == "b.ts")
+            .unwrap();
+        assert_eq!(edge.is_sdp_violation, expected == 1);
+    }
+}
