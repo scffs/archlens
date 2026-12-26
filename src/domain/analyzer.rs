@@ -271,15 +271,15 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
 
         let mut is_sdp_violation = false;
         if let (Some(i_from), Some(i_to)) = (nodes[*u].instability, nodes[*v].instability) {
-            let delta = round4(i_to - i_from);
-            if delta > sdp_tolerance {
+            let delta = i_to - i_from;
+            if round4(delta) > sdp_tolerance {
                 is_sdp_violation = true;
                 sdp_violations.push(SdpViolation {
                     from: node_ids[*u].clone(),
                     to: node_ids[*v].clone(),
                     from_instability: i_from,
                     to_instability: i_to,
-                    delta,
+                    delta: round4(delta),
                     weight: details.len(),
                     is_dip_only,
                 });
