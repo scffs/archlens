@@ -526,3 +526,139 @@ fn rust_resolution_symbols_respect_visibility_cfg_test_inline_mods_and_grouped_a
         "private `use ... as PrivateAlias` must not be treated as a re-export"
     );
 }
+
+#[test]
+fn rust_reexports_track_original_names_through_long_and_wildcard_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_fixture(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = 'facades'\nversion = '0.1.0'\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod client; mod first; mod second; mod model; mod other; mod all; mod exports; mod chain;\nmod step0; mod step1; mod step2; mod step3; mod step4; mod step5; mod step6; mod step7;\npub use crate::first::Original as Public;",
+            ),
+            (
+                "src/client.rs",
+                "use crate::{Public, all::Shared, chain::Deep, exports::ViaRoot};",
+            ),
+            (
+                "src/first.rs",
+                "pub use crate::second::Input as Original;\npub use crate::other::Public;",
+            ),
+            ("src/second.rs", "pub use crate::model::Input;"),
+            (
+                "src/model.rs",
+                "pub struct Input;\npub struct Deep;\npub struct Shared;",
+            ),
+            ("src/other.rs", "pub struct Public;"),
+            ("src/all.rs", "pub use crate::exports::*;"),
+            (
+                "src/exports.rs",
+                "pub use crate::model::Shared;\npub use crate::Public as ViaRoot;",
+            ),
+            ("src/chain.rs", "pub use crate::step0::Deep;"),
+        ],
+    );
+    for i in 0..8 {
+        let next = if i == 7 {
+            "model".to_owned()
+        } else {
+            format!("step{}", i + 1)
+        };
+        fs::write(
+            root.join(format!("src/step{i}.rs")),
+            format!("pub use crate::{next}::Deep;"),
+        )
+        .unwrap();
+    }
+    let mut config = AnalysisConfig::new(root);
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    let dependencies: Vec<_> = report
+        .file_graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from == "src/client.rs")
+        .collect();
+    assert_eq!(dependencies.len(), 1, "{dependencies:?}");
+    assert_eq!(dependencies[0].to, "src/model.rs");
+    assert_eq!(
+        dependencies[0].symbols,
+        ["Deep", "Public", "Shared", "ViaRoot"]
+    );
+}
+
+#[test]
+fn rust_imports_can_revisit_a_facade_under_a_different_name() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = 'facades'\nversion = '0.1.0'\n",
+            ),
+            ("src/lib.rs", "mod client; mod a; mod b; mod model;"),
+            ("src/client.rs", "use crate::a::Public;"),
+            (
+                "src/a.rs",
+                "pub use crate::b::Middle as Public;\npub use crate::model::Item;",
+            ),
+            ("src/b.rs", "pub use crate::a::Item as Middle;"),
+            ("src/model.rs", "pub struct Item;"),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = analyze(&config).unwrap().file_graph;
+    let edge = graph
+        .edges
+        .iter()
+        .find(|edge| edge.from == "src/client.rs")
+        .unwrap();
+    assert_eq!(edge.to, "src/model.rs");
+    assert_eq!(edge.symbols, ["Public"]);
+}
+
+#[test]
+fn rust_wildcard_cycles_search_other_branches_without_inventing_missing_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = 'facades'\nversion = '0.1.0'\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod client; mod a; mod b; mod model;\npub use crate::a::*;",
+            ),
+            ("src/client.rs", "use crate::{Item, Missing};"),
+            ("src/a.rs", "pub use crate::b::*;\npub use crate::model::*;"),
+            ("src/b.rs", "pub use crate::a::*;"),
+            ("src/model.rs", "pub struct Item;"),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = analyze(&config).unwrap().file_graph;
+    let client = graph
+        .files
+        .iter()
+        .find(|f| f.path == "src/client.rs")
+        .unwrap();
+    assert_eq!(client.unresolved_imports, ["crate::Missing"]);
+    let edge = graph
+        .edges
+        .iter()
+        .find(|edge| edge.from == "src/client.rs")
+        .unwrap();
+    assert_eq!(edge.to, "src/model.rs");
+    assert_eq!(edge.symbols, ["Item"]);
+}

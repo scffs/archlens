@@ -216,21 +216,28 @@ impl ProjectIndex {
                     }) {
                         let aliased = remaining_aliases.remove(pos);
                         if aliased.alias != "_" {
-                            direct.push(((pf.path.clone(), aliased.alias.clone()), target));
+                            direct.push((
+                                (pf.path.clone(), aliased.alias.clone()),
+                                target,
+                                raw.symbols.first().cloned(),
+                            ));
                         }
                     } else if raw.specifier.ends_with("::*") || raw.symbols.is_empty() {
                         wildcards.push((pf.path.clone(), target));
                     } else {
                         for sym in &raw.symbols {
-                            direct.push(((pf.path.clone(), sym.clone()), target.clone()));
+                            direct.push(((pf.path.clone(), sym.clone()), target.clone(), None));
                         }
                     }
                 }
             }
         }
 
-        for (k, v) in direct {
-            self.reexports.insert(k, v);
+        for (key, target, original) in direct {
+            if let Some(name) = original {
+                self.reexport_originals.insert(key.clone(), name);
+            }
+            self.reexports.insert(key, target);
         }
         for (src, tgt) in wildcards {
             self.wildcard_reexports.entry(src).or_default().push(tgt);

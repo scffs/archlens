@@ -106,6 +106,8 @@ pub struct ProjectIndex {
     pub abstract_decls: HashMap<String, HashSet<String>>,
     /// Direct re-export map: `(facade_file, symbol_name) -> target_file`.
     pub reexports: HashMap<(String, String), String>,
+    /// For named Rust re-exports with an alias, map the public name to the name in the target.
+    pub reexport_originals: HashMap<(String, String), String>,
     /// Wildcard re-export map: `facade_file -> Vec<target_file>`.
     pub wildcard_reexports: HashMap<String, Vec<String>>,
 }
