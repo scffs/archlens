@@ -61,6 +61,46 @@ test('visible edges with an arrow in a module ID stay distinct', () => {
   expect(graph.edges[1].weight).toBe(1);
 });
 
+test('focus follows active dependencies in each direction and keeps the shortest hop', () => {
+  const edges = [
+    { from: 'a', to: 'b' },
+    { from: 'b', to: 'c' },
+    { from: 'c', to: 'a' },
+    { from: 'b', to: 'd' },
+    { from: 'a', to: 'cut', isAllCut: true },
+    { from: 'temporal', to: 'a', isTemporal: true },
+  ];
+  expect([...model.computeBlastRadius(edges, 'a', 1, 'downstream').keys()]).toEqual(['a', 'b']);
+  expect([...model.computeBlastRadius(edges, 'a', 1, 'upstream').keys()]).toEqual(['a', 'c']);
+  expect(model.computeBlastRadius(edges, 'a')).toEqual(new Map([
+    ['a', { hop: 0, dir: 'self' }],
+    ['b', { hop: 1, dir: 'both' }],
+    ['c', { hop: 1, dir: 'both' }],
+    ['d', { hop: 2, dir: 'downstream' }],
+  ]));
+});
+
+test('Path Finder finds the shortest route beyond the old depth and breadth limits', () => {
+  const ids = Array.from({ length: 20 }, (_, i) => String(i));
+  const links = ids.slice(1).map((to, i) => ({ from: ids[i], to }));
+  const deadEnds = Array.from({ length: 4100 }, (_, i) => ({ from: '0', to: 'dead' + i }));
+  expect(model.findPaths([...deadEnds, ...links], '0', '19')).toEqual([ids]);
+  expect(model.findPaths(links, '19', '0')).toEqual([]);
+});
+
+test('Path Finder orders distinct simple paths and ignores cut and temporal links', () => {
+  const edges = [
+    { from: 'a', to: 'd', isAllCut: true },
+    { from: 'a', to: 'd', isTemporal: true },
+    ...['ab', 'ab', 'ac', 'ba', 'bc', 'cd', 'bd'].map(([from, to]) => ({ from, to })),
+  ];
+  const paths = [['a', 'b', 'd'], ['a', 'c', 'd'], ['a', 'b', 'c', 'd']];
+  expect(model.findPaths(edges, 'a', 'd')).toEqual(paths);
+  expect(model.findPaths(edges, 'a', 'd', 1)).toEqual(paths.slice(0, 1));
+  expect(model.findPaths(edges, 'a', 'd', 0)).toEqual([]);
+  expect(model.findPaths(edges, 'a', 'a')).toEqual([]);
+});
+
 test('an explicitly zero Main Sequence band is used in the projected graph', () => {
   const target = sourceFile('core.js');
   target.symbols = { abstract_declarations: 3, concrete_declarations: 1 };
@@ -245,44 +285,4 @@ test('marks active pain at the hotspot boundary only inside the Zone of Pain', (
       abstractness: 0.75, instability: 0.75, distance: 0.5,
       zone: 'zone_of_uselessness', activePain: false,
     });
-});
-
-test('focus follows active dependencies in each direction and keeps the shortest hop', () => {
-  const edges = [
-    { from: 'a', to: 'b' },
-    { from: 'b', to: 'c' },
-    { from: 'c', to: 'a' },
-    { from: 'b', to: 'd' },
-    { from: 'a', to: 'cut', isAllCut: true },
-    { from: 'temporal', to: 'a', isTemporal: true },
-  ];
-  expect([...model.computeBlastRadius(edges, 'a', 1, 'downstream').keys()]).toEqual(['a', 'b']);
-  expect([...model.computeBlastRadius(edges, 'a', 1, 'upstream').keys()]).toEqual(['a', 'c']);
-  expect(model.computeBlastRadius(edges, 'a')).toEqual(new Map([
-    ['a', { hop: 0, dir: 'self' }],
-    ['b', { hop: 1, dir: 'both' }],
-    ['c', { hop: 1, dir: 'both' }],
-    ['d', { hop: 2, dir: 'downstream' }],
-  ]));
-});
-
-test('Path Finder finds the shortest route beyond the old depth and breadth limits', () => {
-  const ids = Array.from({ length: 20 }, (_, i) => String(i));
-  const links = ids.slice(1).map((to, i) => ({ from: ids[i], to }));
-  const deadEnds = Array.from({ length: 4100 }, (_, i) => ({ from: '0', to: 'dead' + i }));
-  expect(model.findPaths([...deadEnds, ...links], '0', '19')).toEqual([ids]);
-  expect(model.findPaths(links, '19', '0')).toEqual([]);
-});
-
-test('Path Finder orders distinct simple paths and ignores cut and temporal links', () => {
-  const edges = [
-    { from: 'a', to: 'd', isAllCut: true },
-    { from: 'a', to: 'd', isTemporal: true },
-    ...['ab', 'ab', 'ac', 'ba', 'bc', 'cd', 'bd'].map(([from, to]) => ({ from, to })),
-  ];
-  const paths = [['a', 'b', 'd'], ['a', 'c', 'd'], ['a', 'b', 'c', 'd']];
-  expect(model.findPaths(edges, 'a', 'd')).toEqual(paths);
-  expect(model.findPaths(edges, 'a', 'd', 1)).toEqual(paths.slice(0, 1));
-  expect(model.findPaths(edges, 'a', 'd', 0)).toEqual([]);
-  expect(model.findPaths(edges, 'a', 'a')).toEqual([]);
 });
