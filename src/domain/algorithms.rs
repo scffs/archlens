@@ -1,76 +1,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use petgraph::algo::tarjan_scc;
+use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, EdgeIndex, NodeIndex};
 
-use crate::domain::metrics::{CycleBreakEdge, DetailedFileEdge, MisplacedFile, round3, round4};
+use crate::domain::components::Components;
+use crate::domain::metrics::{CycleBreakEdge, DetailedFileEdge, MisplacedFile, round4};
 use crate::domain::model::FileGraph;
 
-/// Compute propagation cost (`0.0..=1.0`), Lakos ACD, and Lakos NCCD.
-///
-/// For `n` nodes, performs BFS from each node to measure exact transitive reachability.
+/// Compute propagation cost (`0.0..=1.0`), Lakos ACD, and Lakos NCCD
+/// from the exact transitive reachability of the directed graph.
 pub fn compute_propagation_and_nccd(n: usize, edges: &[(usize, usize)]) -> (f64, f64, f64) {
-    if n == 0 {
-        return (0.0, 0.0, 0.0);
-    }
-
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &(u, v) in edges {
-        if u < n && v < n && u != v {
-            adj[u].push(v);
-        }
-    }
-
-    let mut ccd = 0usize;
-    let mut visited = vec![0usize; n];
-    let mut queue = VecDeque::with_capacity(n);
-
-    for start in 0..n {
-        let stamp = start + 1;
-        visited[start] = stamp;
-        queue.push_back(start);
-        let mut reachable = 1usize;
-
-        while let Some(cur) = queue.pop_front() {
-            for &next in &adj[cur] {
-                if visited[next] != stamp {
-                    visited[next] = stamp;
-                    reachable += 1;
-                    queue.push_back(next);
-                }
-            }
-        }
-        ccd += reachable;
-    }
-
-    let propagation_cost = round4(ccd as f64 / (n * n) as f64);
-    let acd = round3(ccd as f64 / n as f64);
-    let balanced_ccd = balanced_binary_tree_ccd(n);
-    let nccd = if balanced_ccd > 0.0 {
-        round3(ccd as f64 / balanced_ccd)
-    } else {
-        1.0
-    };
-
-    (propagation_cost, acd, nccd)
-}
-
-/// Cumulative Component Dependency of a balanced binary tree with `n` nodes (Lakos reference).
-fn balanced_binary_tree_ccd(n: usize) -> f64 {
-    if n <= 1 {
-        return n as f64;
-    }
-    let mut remaining = n;
-    let mut level = 0u32;
-    let mut ccd = 0.0_f64;
-    while remaining > 0 {
-        let nodes_at_level = (1usize << level.min(30)).min(remaining);
-        // Each node at depth `level` has `level + 1` nodes on its path to the root (including self).
-        ccd += (nodes_at_level as f64) * f64::from(level + 1);
-        remaining -= nodes_at_level;
-        level += 1;
-    }
-    ccd
+    Components::new(n, edges.iter().copied()).propagation_and_nccd()
 }
 
 struct SccInternalEdge<'a> {
@@ -256,7 +196,7 @@ fn compute_cycle_break_edges_inner(
 }
 
 fn fill_local_scc_map(g: &DiGraph<(), usize>, scc_of: &mut [usize], scc_sizes: &mut [usize]) {
-    let sccs = tarjan_scc(g);
+    let sccs = kosaraju_scc(g);
     scc_sizes.fill(0);
     for (cid, comp) in sccs.iter().enumerate() {
         scc_sizes[cid] = comp.len();

@@ -11,7 +11,7 @@ Standalone Rust library and CLI architecture intelligence tool that combines sta
 - **Architecture & behavioral metrics**:
   - Clean Architecture **Ca**, **Ce**, **I**, **A**, **D**, **Relational Cohesion H**, **DIP ratio**, **Active Pain** (Zone of Pain weighted by Git hotspot activity)
   - System coupling metrics: **Propagation Cost**, **ACD**, **NCCD**
-  - **Tarjan SCC cycles** + **Minimum Feedback Arc Set** cut suggestions
+  - **Strongly connected components** and suggested edges to cut to break cycles
   - **Louvain community detection** + module-level Feature Envy (misplaced files)
   - **Git behavioral analysis**: commit churn, hotspot scores, bus factor (top author share), and **Temporal / Logical Coupling** (hidden co-changes without static imports)
 - **Declarative architecture rules & PR diff**:
