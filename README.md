@@ -29,7 +29,7 @@ Standalone Rust library and CLI architecture intelligence tool that combines sta
 ## Installation
 
 ```bash
-cargo install --git https://github.com/scffs/archlens
+cargo install --locked --git https://github.com/scffs/archlens archlens
 ```
 
 ## Usage
