@@ -184,12 +184,7 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
             ))
         };
 
-        let distance = match (instability, abstractness) {
-            (Some(inst), Some(abstr)) => Some(round4((abstr + inst - 1.0).abs())),
-            _ => None,
-        };
-
-        let zone = classify_zone(instability, abstractness, distance, main_sequence_band);
+        let (distance, zone) = classify_zone(instability, abstractness, main_sequence_band);
         let active_pain = zone == ArchitectureZone::ZoneOfPain && max_hotspot >= 0.30;
         let primary_language = detect_primary_language(&languages);
         let dip_ratio = if incident_total[i] > 0 {
@@ -253,7 +248,7 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
         let mut is_sdp_violation = false;
         if let (Some(i_from), Some(i_to)) = (nodes[u].instability, nodes[v].instability) {
             let delta = i_to - i_from;
-            if delta > sdp_tolerance {
+            if round4(delta) > sdp_tolerance {
                 is_sdp_violation = true;
                 sdp_violations.push(SdpViolation {
                     from: node_ids[u].clone(),
@@ -383,23 +378,23 @@ fn cycle_groups(
 fn classify_zone(
     instability: Option<f64>,
     abstractness: Option<f64>,
-    distance: Option<f64>,
     band: f64,
-) -> ArchitectureZone {
+) -> (Option<f64>, ArchitectureZone) {
     let Some(inst) = instability else {
-        return ArchitectureZone::Isolated;
+        return (None, ArchitectureZone::Isolated);
     };
     let Some(abstr) = abstractness else {
-        return ArchitectureZone::NoEntities;
+        return (None, ArchitectureZone::NoEntities);
     };
-    let dist = distance.unwrap_or_else(|| (abstr + inst - 1.0).abs());
-    if dist <= band {
+    let distance = round4((abstr + inst - 1.0).abs());
+    let zone = if distance <= band {
         ArchitectureZone::MainSequence
     } else if abstr + inst < 1.0 {
         ArchitectureZone::ZoneOfPain
     } else {
         ArchitectureZone::ZoneOfUselessness
-    }
+    };
+    (Some(distance), zone)
 }
 
 fn detect_primary_language(languages: &BTreeMap<Language, usize>) -> String {

@@ -4,6 +4,57 @@ use std::process::Command;
 use tempfile::TempDir;
 
 #[test]
+fn invalid_metric_fractions_fail_before_generating_a_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let path = root.join("report.json");
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_archlens"));
+    cli.arg("analyze")
+        .arg(root)
+        .args(["--no-git", "--quiet", "--json"])
+        .arg(&path);
+    fs::write(
+        root.join("archlens.toml"),
+        "[thresholds]\nmax_propagation_cost = nan",
+    )
+    .unwrap();
+    let output = cli.output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("max_propagation_cost"));
+    assert!(!path.exists());
+    cli.args(["--max-propagation-cost", "1.0", "--band", "0"]);
+    assert!(cli.output().unwrap().status.success());
+    archlens::report::json::load_report_json(&path).unwrap();
+
+    fs::remove_file(root.join("archlens.toml")).unwrap();
+    for option in [
+        "--max-distance=inf",
+        "--max-propagation-cost=NaN",
+        "--band=NaN",
+        "--sdp-tolerance=1.1",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_archlens"))
+            .arg("analyze")
+            .arg(root)
+            .arg(option)
+            .args(["--quiet", "--no-git"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{option}");
+        let name = option
+            .split('=')
+            .next()
+            .unwrap()
+            .trim_start_matches('-')
+            .replace('-', "_");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&name),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
 fn analyze_checks_the_requested_view_and_warns_about_unknown_views() {
     let temp = TempDir::new().expect("tempdir");
     let src = temp.path().join("src");

@@ -49,6 +49,7 @@ pub fn analyze_with_plugins(
     config: &AnalysisConfig,
     plugins: &AnalysisPlugins<'_>,
 ) -> Result<AnalysisReport> {
+    config.validate()?;
     let canonical_root = config
         .root
         .canonicalize()
@@ -112,6 +113,7 @@ pub fn analyze_file_graph_with_plugins(
     config: &AnalysisConfig,
     plugins: &AnalysisPlugins<'_>,
 ) -> Result<AnalysisReport> {
+    config.validate()?;
     let mut owned = file_graph.clone();
     domain::projection::assign_auto_module_ids(&mut owned);
     analyze_file_graph_with_git(root, owned, None, config, plugins)

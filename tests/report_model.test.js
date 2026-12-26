@@ -102,6 +102,32 @@ test('an explicitly zero SDP tolerance is used in both report graph and simulati
   expect(edge.isSdpViolation).toBe(true);
 });
 
+test('the Main Sequence band includes the displayed four-decimal distance', () => {
+  const node = { abstractCount: 0, concreteCount: 1, hotspot: 0.35 };
+  expect(model.nodeMetrics(node, 3, 7, 0.3)).toMatchObject({
+    distance: 0.3, zone: 'main_sequence', activePain: false,
+  });
+  expect(model.nodeMetrics({ ...node, abstractCount: 2 }, 2, 1, 0)).toMatchObject({
+    abstractness: 0.6667, instability: 0.3333, distance: 0, zone: 'main_sequence',
+  });
+});
+
+test('both SDP calculations compare the rounded instability delta with the tolerance', () => {
+  const files = ['a', 'b', 'c', 'd', 'e'].map(id => sourceFile(id));
+  const edges = [
+    ...['b', 'c', 'd'].map(to => ({ from: 'a', to })),
+    ...['a', 'c', 'd', 'e'].map(to => ({ from: 'b', to })),
+  ];
+  for (const [tolerance, expected] of [[0.0499, true], [0.05, false], [0.0501, false]]) {
+    const report = { sdp_tolerance: tolerance, file_graph: { files, edges } };
+    const hierarchy = model.buildHierarchy(report);
+    const graph = model.projectCompoundGraph(hierarchy, { expandedIds: new Set(), report });
+    const edge = graph.edges.find(edge => edge.from === 'mod:a' && edge.to === 'mod:b');
+    expect(edge.isSdpViolation).toBe(expected);
+    expect(hierarchy.moduleMetrics.sdpCount).toBe(expected ? 1 : 0);
+  }
+});
+
 test('cycles and propagation measure the same directed graph', () => {
   const ids = ['a', 'b', 'c'];
   const edges = [

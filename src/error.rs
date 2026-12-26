@@ -14,6 +14,9 @@ pub enum ArchLensError {
         source: std::io::Error,
     },
 
+    #[error("invalid {name} value {value}. Expected a finite number between 0 and 1 inclusive")]
+    InvalidFraction { name: &'static str, value: f64 },
+
     #[error("failed to parse config file {path}: {source}")]
     ConfigParse {
         path: PathBuf,
