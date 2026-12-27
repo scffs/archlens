@@ -3,14 +3,70 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, EdgeIndex, NodeIndex};
 
-use crate::domain::components::Components;
+use crate::domain::components::{Components, dependency_metrics};
 use crate::domain::metrics::{CycleBreakEdge, DetailedFileEdge, MisplacedFile, round4};
 use crate::domain::model::FileGraph;
 
 /// Compute propagation cost (`0.0..=1.0`), Lakos ACD, and Lakos NCCD
 /// from the exact transitive reachability of the directed graph.
 pub fn compute_propagation_and_nccd(n: usize, edges: &[(usize, usize)]) -> (f64, f64, f64) {
-    Components::new(n, edges.iter().copied()).propagation_and_nccd()
+    if edges.is_empty() {
+        return dependency_metrics(n, n as f64);
+    }
+    // A single outgoing edge per vertex means every walk is a path,
+    // possibly ending in a cycle. No component graph is needed.
+    let mut nodes = vec![Successor::Counted(1); n];
+    for &(from, to) in edges {
+        if to < n
+            && let Some(slot) = nodes.get_mut(from)
+        {
+            if matches!(slot, Successor::Next(_)) {
+                drop(nodes);
+                return Components::new(n, edges.iter().copied()).propagation_and_nccd();
+            }
+            *slot = Successor::Next(to);
+        }
+    }
+    dependency_metrics(n, path_dependency(&mut nodes))
+}
+
+#[derive(Clone, Copy)]
+enum Successor {
+    Next(usize),
+    Visiting(usize),
+    Counted(usize),
+}
+
+fn path_dependency(nodes: &mut [Successor]) -> f64 {
+    let mut total = 0.0;
+    let mut path = Vec::new();
+    for start in 0..nodes.len() {
+        let mut current = start;
+        let mut count = loop {
+            match nodes[current] {
+                Successor::Counted(size) => break size,
+                Successor::Next(next) => {
+                    nodes[current] = Successor::Visiting(path.len());
+                    path.push(current);
+                    current = next;
+                }
+                Successor::Visiting(entry) => {
+                    // Every member reaches exactly the vertices in its cycle.
+                    let size = path.len() - entry;
+                    for member in path.drain(entry..) {
+                        nodes[member] = Successor::Counted(size);
+                    }
+                    break size;
+                }
+            }
+        };
+        while let Some(node) = path.pop() {
+            count += 1;
+            nodes[node] = Successor::Counted(count);
+        }
+        total += count as f64;
+    }
+    total
 }
 
 struct SccInternalEdge<'a> {

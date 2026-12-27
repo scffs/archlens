@@ -4,6 +4,18 @@ use petgraph::visit::Reversed;
 
 use super::metrics::{round3, round4};
 
+pub(super) fn dependency_metrics(n: usize, ccd: f64) -> (f64, f64, f64) {
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let count = n as f64;
+    (
+        round4(ccd / (count * count)),
+        round3(ccd / count),
+        round3(ccd / balanced_binary_tree_ccd(n)),
+    )
+}
+
 /// Strongly connected components in dependency-first order. All members of
 /// a component reach the same nodes, including every member of that component.
 pub(super) struct Components {
@@ -57,17 +69,7 @@ impl Components {
     }
 
     pub fn propagation_and_nccd(&self) -> (f64, f64, f64) {
-        let n = self.component_of.len();
-        if n == 0 {
-            return (0.0, 0.0, 0.0);
-        }
-        let ccd = self.cumulative_dependency();
-        let count = n as f64;
-        (
-            round4(ccd / (count * count)),
-            round3(ccd / count),
-            round3(ccd / balanced_binary_tree_ccd(n)),
-        )
+        dependency_metrics(self.component_of.len(), self.cumulative_dependency())
     }
 
     fn cumulative_dependency(&self) -> f64 {
