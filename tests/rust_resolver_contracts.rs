@@ -723,3 +723,228 @@ fn rust_wildcard_cycles_search_other_branches_without_inventing_missing_exports(
     assert_eq!(edge.to, "src/model.rs");
     assert_eq!(edge.symbols, ["Item"]);
 }
+
+#[test]
+fn rust_inline_modules_preserve_sibling_paths_and_test_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(
+        dir.path(),
+        &[
+            (
+                "src/lib.rs",
+                r"pub mod feature {
+    pub mod io {
+        #[cfg(test)]
+        // The helper belongs to this module, not the crate root.
+        mod helper;
+        pub mod leaf;
+    }
+    #[cfg(test)]
+    mod support {
+        mod extra;
+    }
+}
+pub mod helper;
+",
+            ),
+            ("src/helper.rs", "pub struct Live;"),
+            ("src/feature/io/helper.rs", "pub struct Mock;"),
+            ("src/feature/io/leaf/mod.rs", "pub struct Leaf;"),
+            ("src/feature/support/extra.rs", "pub struct Extra;"),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    config.include_mod_decls = true;
+    for include_tests in [false, true] {
+        config.include_tests = include_tests;
+        let graph = analyze(&config).expect("analyze nested modules").file_graph;
+        let mut children = vec!["src/feature/io/leaf/mod.rs", "src/helper.rs"];
+        if include_tests {
+            children.extend(["src/feature/io/helper.rs", "src/feature/support/extra.rs"]);
+        }
+        children.sort_unstable();
+        let paths: Vec<_> = graph.files.iter().map(|file| file.path.as_str()).collect();
+        let mut expected = children.clone();
+        expected.push("src/lib.rs");
+        assert_eq!(paths, expected);
+        let mut targets: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.from == "src/lib.rs")
+            .map(|edge| edge.to.as_str())
+            .collect();
+        targets.sort_unstable();
+        assert_eq!(targets, children);
+    }
+}
+
+#[test]
+fn rust_inline_modules_preserve_deep_items_and_return_to_the_outer_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let depth = 4_096;
+    let source = format!(
+        "{}pub struct Deep; pub use std::io::Read;{}\n#[cfg({}test{})] mod helpers;\npub use std::io::Write;",
+        "pub mod child {".repeat(depth),
+        "}".repeat(depth),
+        "all(".repeat(depth),
+        ")".repeat(depth),
+    );
+    write_fixture(dir.path(), &[("src/lib.rs", &source)]);
+    let parsed = parse_source("src/lib.rs", &source, Language::Rust, false).expect("parse Rust");
+    assert_eq!(parsed.cfg_test_mods, ["helpers"]);
+    let imports: Vec<_> = parsed
+        .raw_imports
+        .iter()
+        .map(|item| item.specifier.as_str())
+        .collect();
+    assert_eq!(imports, ["std::io::Read", "std::io::Write"]);
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = analyze(&config)
+        .expect("resolve the nested module")
+        .file_graph;
+    assert_eq!(graph.files[0].declarations[0].name, "Deep");
+    let report = archlens::find_unused_reexports(&config).expect("scan Rust");
+    let [inner, outer] = report.unused.as_slice() else {
+        panic!("expected the two unused imports");
+    };
+    assert_eq!(inner.symbol, "Read");
+    assert_eq!(inner.module_path.len(), depth);
+    assert!(inner.module_path.iter().all(|part| part == "child"));
+    assert_eq!(outer.symbol, "Write");
+    assert_eq!(outer.module_path, [] as [String; 0]);
+}
+
+#[test]
+fn rust_inline_module_paths_bind_before_an_equally_named_crate_module() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(
+        dir.path(),
+        &[
+            (
+                "src/lib.rs",
+                r"pub mod helper;
+pub mod outer {
+    pub fn first(_: helper::Error) {}
+    pub fn second(_: self::helper::Result<()>) {}
+    pub mod nested {
+        use super::helper::Write;
+        pub fn third(_: &dyn Write) {}
+    }
+    pub mod helper;
+}
+",
+            ),
+            ("src/helper.rs", "pub use std::fmt::{Error, Result, Write};"),
+            (
+                "src/outer/helper.rs",
+                "pub use std::io::{Error, Result, Write};",
+            ),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = analyze(&config)
+        .expect("analyze local module paths")
+        .file_graph;
+    let dependencies: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from == "src/lib.rs")
+        .map(|edge| (edge.to.as_str(), edge.lines.as_slice()))
+        .collect();
+    let report = archlens::find_unused_reexports(&config).expect("scan Rust");
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| (item.file.as_str(), item.symbol.as_str()))
+        .collect();
+    assert_eq!(
+        unused,
+        [
+            ("src/helper.rs", "Error"),
+            ("src/helper.rs", "Result"),
+            ("src/helper.rs", "Write")
+        ]
+    );
+    assert_eq!(
+        dependencies,
+        [("src/outer/helper.rs", [3, 4, 6].as_slice())]
+    );
+}
+
+#[test]
+fn rust_inline_super_keeps_local_bindings_in_the_same_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(
+        dir.path(),
+        &[
+            ("src/lib.rs", "pub mod feature;"),
+            (
+                "src/feature.rs",
+                r"use std::io::Read as Reader;
+pub use std::io::Write as Writer;
+pub use worker::Task as Alias;
+pub fn run() {}
+const LIMIT: usize = 1;
+macro_rules! define_error { (enum $name:ident {}) => { enum $name {} } }
+define_error! { enum Generated {} }
+#[cfg(test)]
+mod support { pub struct Context; }
+#[cfg(test)]
+mod tests {
+    use super::{run, LIMIT, Reader, Writer, Generated, support::Context, Alias};
+    use super::*;
+    use super::worker::Task;
+}
+mod worker;",
+            ),
+            ("src/feature/worker.rs", "pub struct Task;"),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    config.include_tests = true;
+    let graph = analyze(&config).expect("analyze test imports").file_graph;
+    let feature = graph
+        .files
+        .iter()
+        .find(|f| f.path == "src/feature.rs")
+        .unwrap();
+    assert_eq!(feature.unresolved_imports, [] as [String; 0]);
+    let edges: Vec<_> = graph
+        .edges
+        .iter()
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect();
+    assert_eq!(edges, [("src/feature.rs", "src/feature/worker.rs")]);
+    assert_eq!(graph.edges[0].lines, [3, 12, 14]);
+}
+
+#[test]
+fn rust_inline_super_preserves_unresolved_references() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(
+        dir.path(),
+        &[(
+            "src/lib.rs",
+            "mod missing; use self::Missing; mod caller { use super::{Missing, missing::Item, absent::*}; use crate::Unknown; }",
+        )],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = analyze(&config)
+        .expect("analyze missing imports")
+        .file_graph;
+    assert_eq!(
+        graph.files[0].unresolved_imports,
+        [
+            "crate::Unknown",
+            "self::Missing",
+            "self::absent::*",
+            "self::missing::Item"
+        ]
+    );
+    assert_eq!(graph.edges, [] as [archlens::FileEdge; 0]);
+}

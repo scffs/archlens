@@ -324,69 +324,6 @@ fn propagate_usages(
     }
 }
 
-fn resolve_rust_ref_with_mod_path(
-    index: &ProjectIndex,
-    caller_path: &str,
-    in_mod_path: &[String],
-    specifier: &str,
-    inline_modules: &HashMap<Vec<String>, HashSet<String>>,
-) -> Option<(String, Vec<String>, bool)> {
-    let first = specifier
-        .split_once("::")
-        .map_or(specifier, |(name, _)| name);
-    if inline_modules
-        .get(in_mod_path)
-        .is_some_and(|children| children.contains(first))
-    {
-        let prefix = std::iter::once("self").chain(in_mod_path.iter().map(String::as_str));
-        let path = prefix
-            .chain(std::iter::once(specifier))
-            .collect::<Vec<_>>()
-            .join("::");
-        return rust::resolve_rust_import_with_tail(index, caller_path, &path);
-    }
-    if !in_mod_path.is_empty() {
-        let segments: Vec<&str> = specifier.split("::").filter(|s| !s.is_empty()).collect();
-
-        match segments.first().copied() {
-            Some("self") => {
-                let mut rewritten: Vec<&str> = Vec::new();
-                rewritten.push("self");
-                rewritten.extend(in_mod_path.iter().map(String::as_str));
-                rewritten.extend_from_slice(&segments[1..]);
-                return rust::resolve_rust_import_with_tail(
-                    index,
-                    caller_path,
-                    &rewritten.join("::"),
-                );
-            }
-            Some("super") => {
-                let ups = segments.iter().take_while(|s| **s == "super").count();
-                let mut rewritten: Vec<&str> = Vec::new();
-                if ups <= in_mod_path.len() {
-                    rewritten.push("self");
-                    rewritten.extend(
-                        in_mod_path[..in_mod_path.len() - ups]
-                            .iter()
-                            .map(String::as_str),
-                    );
-                } else {
-                    rewritten.extend(std::iter::repeat_n("super", ups - in_mod_path.len()));
-                }
-                rewritten.extend_from_slice(&segments[ups..]);
-                return rust::resolve_rust_import_with_tail(
-                    index,
-                    caller_path,
-                    &rewritten.join("::"),
-                );
-            }
-            _ => {}
-        }
-    }
-
-    rust::resolve_rust_import_with_tail(index, caller_path, specifier)
-}
-
 fn collect_rust_usages(
     index: &ProjectIndex,
     caller_path: &str,
@@ -396,13 +333,10 @@ fn collect_rust_usages(
     let mut local_module_bindings: LocalModuleBindings = HashMap::new();
 
     for r in &extraction.rust_refs {
-        let Some((target_file, tail_owned, is_wildcard)) = resolve_rust_ref_with_mod_path(
-            index,
-            caller_path,
-            &r.in_mod_path,
-            &r.specifier,
-            &extraction.inline_modules,
-        ) else {
+        let path = crate::inline_modules::file_relative_path(&r.in_mod_path, &r.specifier);
+        let Some((target_file, tail_owned, is_wildcard)) =
+            rust::resolve_rust_import_with_tail(index, caller_path, &path)
+        else {
             continue;
         };
 

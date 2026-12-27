@@ -17,13 +17,17 @@ pub(crate) struct AliasedReExport {
 #[derive(Debug, Default)]
 pub(crate) struct RustResolutionSymbols {
     pub(crate) extra_decls: Vec<String>,
+    pub(crate) local_bindings: HashSet<String>,
     pub(crate) aliased_reexports: Vec<AliasedReExport>,
 }
 
 /// Extract additional top-level symbol names needed for import/re-export resolution
 /// (concrete `type` aliases, `const`, `static`, `macro_rules!`) and aliased `pub use ... as Alias`
 /// entries without altering `ParsedFile::declarations` or `ParsedFile::raw_imports`.
-pub(crate) fn extract_rust_resolution_symbols(source: &str) -> RustResolutionSymbols {
+pub(crate) fn extract_rust_resolution_symbols(
+    source: &str,
+    imports: &[RawImport],
+) -> RustResolutionSymbols {
     let mut parser = Parser::new();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -31,13 +35,27 @@ pub(crate) fn extract_rust_resolution_symbols(source: &str) -> RustResolutionSym
     {
         return RustResolutionSymbols::default();
     }
-    symbols_from_tree(parser.parse(source, None).as_ref(), source)
+    symbols_from_tree(parser.parse(source, None).as_ref(), source, imports)
 }
 
-pub(crate) fn symbols_from_tree(tree: Option<&Tree>, source: &str) -> RustResolutionSymbols {
+pub(crate) fn symbols_from_tree(
+    tree: Option<&Tree>,
+    source: &str,
+    imports: &[RawImport],
+) -> RustResolutionSymbols {
     let mut out = RustResolutionSymbols::default();
     if let Some(tree) = tree {
-        walk_resolution_symbols(tree.root_node(), source, &mut out);
+        let root = tree.root_node();
+        walk_resolution_symbols(root, source, &mut out);
+        let local: HashSet<_> = imports
+            .iter()
+            .filter_map(|raw| raw.specifier.strip_prefix("self::"))
+            .filter_map(|path| path.split("::").next())
+            .filter(|&name| name != "*")
+            .collect();
+        if !local.is_empty() {
+            collect_local_bindings(root, source, &local, &mut out.local_bindings);
+        }
     }
     out
 }
@@ -47,32 +65,12 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
 }
 
 fn walk_resolution_symbols(container: Node<'_>, source: &str, out: &mut RustResolutionSymbols) {
-    let mut cursor = container.walk();
-    let mut pending_cfg_test = false;
-
-    for child in container.children(&mut cursor) {
+    let visit = |item: &crate::inline_modules::Item<'_, '_>| {
+        if item.test_only {
+            return;
+        }
+        let child = item.node;
         let kind = child.kind();
-
-        if kind == "attribute_item" {
-            if is_cfg_test_attr(child, source) {
-                pending_cfg_test = true;
-            }
-            continue;
-        }
-
-        if matches!(
-            kind,
-            "line_comment" | "block_comment" | "inner_attribute_item"
-        ) {
-            continue;
-        }
-
-        let skip_test_item = pending_cfg_test;
-        pending_cfg_test = false;
-        if skip_test_item {
-            continue;
-        }
-
         match kind {
             "type_item" | "const_item" | "static_item" | "macro_definition" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
@@ -100,53 +98,68 @@ fn walk_resolution_symbols(container: Node<'_>, source: &str, out: &mut RustReso
                     });
                 }
             }
-            "mod_item" => {
-                if let Some(body) = child.child_by_field_name("body") {
-                    let mod_name = child
-                        .child_by_field_name("name")
-                        .map_or("", |n| node_text(n, source));
-                    if !matches!(mod_name, "tests" | "test") {
-                        walk_resolution_symbols(body, source, out);
-                    }
+            _ => {}
+        }
+    };
+    crate::inline_modules::for_each_item(container, source, false, visit);
+}
+
+// Imports, inline modules and names introduced by item macros are
+// visible to inline children. Do not expose them through wildcard re-exports.
+fn collect_local_bindings(
+    root: Node<'_>,
+    source: &str,
+    wanted: &HashSet<&str>,
+    names: &mut HashSet<String>,
+) {
+    let mut remember = |name: &str| {
+        if wanted.contains(name) {
+            names.insert(name.to_owned());
+        }
+    };
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            "mod_item" if child.child_by_field_name("body").is_some() => {
+                if let Some(name) = child.child_by_field_name("name") {
+                    remember(node_text(name, source));
                 }
             }
+            "use_declaration" => {
+                if let Some(arg) = child.child_by_field_name("argument") {
+                    crate::rust_use::for_each_use(arg, source, |path, alias, _| {
+                        if let Some(name) = alias.or_else(|| path.last().map(String::as_str))
+                            && !matches!(path, [first, last] if first == "self" && last == name)
+                        {
+                            remember(name);
+                        }
+                    });
+                }
+            }
+            "macro_invocation" => collect_macro_bindings(child, source, &mut remember),
             _ => {}
         }
     }
 }
 
-fn is_cfg_test_attr(node: Node<'_>, source: &str) -> bool {
-    let Some(attr) = node.named_child(0) else {
-        return false;
+// Read explicitly named items in a macro input without expanding the macro.
+fn collect_macro_bindings(node: Node<'_>, source: &str, remember: &mut impl FnMut(&str)) {
+    let mut cursor = node.walk();
+    let Some(tokens) = node
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "token_tree")
+    else {
+        return;
     };
-    let Some(name) = attr.named_child(0) else {
-        return false;
-    };
-    let Some(args) = attr.child_by_field_name("arguments") else {
-        return false;
-    };
-    node_text(name, source) == "cfg" && cfg_token_tree_contains_test(args, source)
-}
-
-fn cfg_token_tree_contains_test(tree: Node<'_>, source: &str) -> bool {
-    let mut cursor = tree.walk();
-    let mut children = tree.named_children(&mut cursor).peekable();
-    while let Some(child) = children.next() {
-        if child.kind() == "identifier" {
-            match node_text(child, source) {
-                "test" => return true,
-                "all" | "any" => {
-                    if let Some(sub) = children.next()
-                        && cfg_token_tree_contains_test(sub, source)
-                    {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
+    let mut cursor = tokens.walk();
+    for token in tokens.children(&mut cursor) {
+        if matches!(token.kind(), "enum" | "struct" | "type" | "trait" | "fn")
+            && let Some(name) = token.next_named_sibling()
+            && name.kind() == "identifier"
+        {
+            remember(node_text(name, source));
         }
     }
-    false
 }
 
 /// Parse a `Cargo.toml` manifest if it defines a `[package]`.
@@ -419,9 +432,19 @@ fn resolve_rust_import_inner(
         RustPathMatch::Module { file, tail } | RustPathMatch::DirectFile { file, tail } => {
             (file, tail, false)
         }
-        // A crate entry is only a fallback. A blind match creates false cycles.
+        // Neither the crate root nor the current file proves that a name
+        // exists. Follow re-exports and keep unknown local imports visible.
         RustPathMatch::CrateEntry { entry, tail } => (entry, tail, true),
-        RustPathMatch::SelfFile { .. } | RustPathMatch::UnresolvedLocal => {
+        RustPathMatch::SelfFile { file, tail } => {
+            let local = tail.first().is_some_and(|name| {
+                index
+                    .rust_local_bindings
+                    .get(&file)
+                    .is_some_and(|names| names.contains(*name))
+            });
+            (file, tail, !local)
+        }
+        RustPathMatch::UnresolvedLocal => {
             return ResolveOutcome::Unresolved(raw.specifier.clone());
         }
         RustPathMatch::External(first) => return ResolveOutcome::External(first.to_string()),

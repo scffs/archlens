@@ -102,6 +102,8 @@ pub struct ProjectIndex {
     pub python_roots: Vec<String>,
     /// Top-level symbol names declared in each file.
     pub file_decls: HashMap<String, HashSet<String>>,
+    /// File-local Rust bindings which do not imply a public re-export.
+    pub rust_local_bindings: HashMap<String, HashSet<String>>,
     /// Abstract symbol names (traits, interfaces, protocols) declared in each file.
     pub abstract_decls: HashMap<String, HashSet<String>>,
     /// Direct re-export map: `(facade_file, symbol_name) -> target_file`.

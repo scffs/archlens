@@ -182,7 +182,7 @@ fn parse_builtin(
         // tree here so workers never queue whole syntax trees.
         let (parsed, tree) =
             parser::rust::RustParser::parse_with_tree(path, source, include_tests)?;
-        let symbols = rust::symbols_from_tree(tree.as_ref(), source);
+        let symbols = rust::symbols_from_tree(tree.as_ref(), source, &parsed.raw_imports);
         Ok((parsed, Some(symbols)))
     } else {
         Ok((

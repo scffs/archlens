@@ -4,6 +4,7 @@ use crate::domain::model::{
     ImportKind, Language, ParsedFile, RawImport, SymbolCounts, SymbolDecl, SymbolKind, Visibility,
 };
 use crate::error::Result;
+use crate::inline_modules;
 use crate::parser::syntax::{
     LanguageParser, Walk, count_non_empty_lines, node_text, parse_tree, walk_tree,
 };
@@ -62,44 +63,31 @@ impl RustParser {
 }
 
 fn walk_items(container: Node<'_>, source: &str, state: &mut RustWalkState) {
-    let mut cursor = container.walk();
-    let mut pending_cfg_test = false;
-
-    for child in container.children(&mut cursor) {
+    let include_tests = state.include_tests;
+    let visit = |item: &inline_modules::Item<'_, '_>| {
+        let child = item.node;
         let kind = child.kind();
-
-        if kind == "attribute_item" {
-            if is_cfg_test_attr(child, source) {
-                pending_cfg_test = true;
-            }
-            continue;
-        }
-
-        if kind == "line_comment" || kind == "block_comment" || kind == "inner_attribute_item" {
-            continue;
-        }
-
-        let skip_test_item = pending_cfg_test && !state.include_tests;
-        pending_cfg_test = false;
-
-        if skip_test_item {
-            // Remember external `#[cfg(test)] mod foo;` declarations so the resolver excludes
-            // those files and submodules from production analysis.
-            if kind == "mod_item"
-                && child.child_by_field_name("body").is_none()
-                && let Some(name_node) = child.child_by_field_name("name")
-            {
-                let name = node_text(name_node, source).trim();
-                if !name.is_empty() {
-                    state.cfg_test_mods.push(name.to_string());
+        if kind == "mod_item" {
+            if let Some(name) = item.external_path(source) {
+                if item.test_only && !include_tests {
+                    state.cfg_test_mods.push(name);
+                } else {
+                    state.imports.push(RawImport {
+                        specifier: format!("mod::{name}"),
+                        kind: ImportKind::ModuleDecl,
+                        line: child.start_position().row + 1,
+                        symbols: Vec::new(),
+                    });
                 }
             }
-            continue;
+            return;
         }
-
+        if item.test_only && !include_tests {
+            return;
+        }
+        let first = state.imports.len();
         match kind {
             "use_declaration" => collect_use_declaration(child, source, &mut state.imports),
-            "mod_item" => handle_mod_item(child, source, state),
             "trait_item" => {
                 push_decl(
                     child,
@@ -161,7 +149,18 @@ fn walk_items(container: Node<'_>, source: &str, state: &mut RustWalkState) {
             }
             _ => {}
         }
-    }
+        if !item.path.is_empty() {
+            for import in &mut state.imports[first..] {
+                item.bind_child(source, &mut import.specifier);
+                if let std::borrow::Cow::Owned(path) =
+                    inline_modules::file_relative_path(item.path, &import.specifier)
+                {
+                    import.specifier = path;
+                }
+            }
+        }
+    };
+    inline_modules::for_each_item(container, source, include_tests, visit);
 }
 
 fn push_decl(
@@ -239,28 +238,6 @@ fn collect_trait_path_segments(node: Node<'_>, source: &str, out: &mut Vec<Strin
             }
         }
         _ => collect_path_segments(node, source, out),
-    }
-}
-
-fn handle_mod_item(node: Node<'_>, source: &str, state: &mut RustWalkState) {
-    if let Some(body) = node.child_by_field_name("body") {
-        let mod_name = node
-            .child_by_field_name("name")
-            .map_or("", |n| node_text(n, source));
-        if !state.include_tests && (mod_name == "tests" || mod_name == "test") {
-            return;
-        }
-        walk_items(body, source, state);
-    } else if let Some(name_node) = node.child_by_field_name("name") {
-        let name = node_text(name_node, source).trim();
-        if !name.is_empty() {
-            state.imports.push(RawImport {
-                specifier: format!("mod::{name}"),
-                kind: ImportKind::ModuleDecl,
-                line: node.start_position().row + 1,
-                symbols: Vec::new(),
-            });
-        }
     }
 }
 
@@ -343,38 +320,4 @@ pub(crate) fn is_rust_path_candidate(first: &str) -> bool {
         .chars()
         .next()
         .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-}
-
-pub(crate) fn is_cfg_test_attr(node: Node<'_>, source: &str) -> bool {
-    let Some(attr) = node.named_child(0) else {
-        return false;
-    };
-    let Some(name) = attr.named_child(0) else {
-        return false;
-    };
-    let Some(args) = attr.child_by_field_name("arguments") else {
-        return false;
-    };
-    node_text(name, source) == "cfg" && cfg_token_tree_contains_test(args, source)
-}
-
-fn cfg_token_tree_contains_test(tree: Node<'_>, source: &str) -> bool {
-    let mut cursor = tree.walk();
-    let mut children = tree.named_children(&mut cursor).peekable();
-    while let Some(child) = children.next() {
-        if child.kind() == "identifier" {
-            match node_text(child, source) {
-                "test" => return true,
-                "all" | "any" => {
-                    if let Some(sub) = children.next()
-                        && cfg_token_tree_contains_test(sub, source)
-                    {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    false
 }

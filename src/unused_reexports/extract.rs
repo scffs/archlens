@@ -3,9 +3,10 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use crate::error::Result;
+use crate::inline_modules;
 use crate::language::Language;
 use crate::parser::js_ts::{extract_vue_script_blocks, ts_language_for_path};
-use crate::parser::rust::{collect_path_segments, is_cfg_test_attr, is_rust_path_candidate};
+use crate::parser::rust::{collect_path_segments, is_rust_path_candidate};
 use crate::parser::{Walk, node_text, parse_tree, unquote, walk_tree};
 
 #[derive(Debug, Clone)]
@@ -50,7 +51,6 @@ pub(super) struct JsReexportRef {
 #[derive(Debug, Default)]
 pub(super) struct FileExtraction {
     pub reexports: Vec<ReExportItem>,
-    pub inline_modules: HashMap<Vec<String>, HashSet<String>>,
     pub test_modules: Vec<String>,
     pub rust_refs: Vec<RustRef>,
     pub js_imports: Vec<JsImportRef>,
@@ -86,14 +86,13 @@ fn extract_rust(rel_path: &str, source: &str) -> Result<FileExtraction> {
         return Ok(out);
     };
 
-    let mut mod_stack = Vec::new();
-    walk_rust_items(
+    inline_modules::for_each_item(
         tree.root_node(),
-        rel_path,
         source,
-        &mut mod_stack,
-        false,
-        &mut out,
+        // Modules named test or tests are still callers. Only cfg attributes
+        // suppress their own re-exports.
+        true,
+        |item| walk_rust_items(item, rel_path, source, &mut out),
     );
     resolve_use_aliases(&mut out.rust_refs);
     Ok(out)
@@ -161,65 +160,23 @@ fn qualify_use(references: &mut Vec<RustRef>, parent: usize, child: usize) {
 }
 
 fn walk_rust_items(
-    container: Node<'_>,
+    item: &inline_modules::Item<'_, '_>,
     rel_path: &str,
     source: &str,
-    mod_stack: &mut Vec<String>,
-    in_cfg_test: bool,
     out: &mut FileExtraction,
 ) {
-    let mut cursor = container.walk();
-    let mut container_in_cfg_test = in_cfg_test;
-    let mut pending_cfg_test = false;
-
-    for child in container.children(&mut cursor) {
-        let kind = child.kind();
-        if kind == "attribute_item" {
-            if is_cfg_test_attr(child, source) {
-                pending_cfg_test = true;
-            }
-            continue;
+    if item.node.kind() == "mod_item" {
+        if item.test_only
+            && let Some(name) = item.external_path(source)
+        {
+            out.test_modules.push(name);
         }
-        if kind == "inner_attribute_item" {
-            if is_cfg_test_attr(child, source) {
-                container_in_cfg_test = true;
-            }
-            continue;
-        }
-        if matches!(kind, "line_comment" | "block_comment") {
-            continue;
-        }
-
-        let child_in_cfg_test = container_in_cfg_test || pending_cfg_test;
-        pending_cfg_test = false;
-
-        match kind {
-            "use_declaration" => {
-                collect_rust_use(child, rel_path, source, mod_stack, child_in_cfg_test, out);
-            }
-            "mod_item" => {
-                let Some(name) = child.child_by_field_name("name") else {
-                    continue;
-                };
-                let name = node_text(name, source).trim();
-                if let Some(body) = child.child_by_field_name("body") {
-                    out.inline_modules
-                        .entry(mod_stack.clone())
-                        .or_default()
-                        .insert(name.to_owned());
-                    mod_stack.push(name.to_owned());
-                    walk_rust_items(body, rel_path, source, mod_stack, child_in_cfg_test, out);
-                    mod_stack.pop();
-                } else if child_in_cfg_test {
-                    mod_stack.push(name.to_owned());
-                    out.test_modules.push(mod_stack.join("/"));
-                    mod_stack.pop();
-                }
-            }
-            _ => {
-                collect_rust_body(child, rel_path, source, mod_stack, child_in_cfg_test, out);
-            }
-        }
+        return;
+    }
+    let before = out.rust_refs.len();
+    collect_rust_body(item.node, rel_path, source, item.path, item.test_only, out);
+    for reference in &mut out.rust_refs[before..] {
+        item.bind_child(source, &mut reference.specifier);
     }
 }
 
@@ -227,7 +184,7 @@ fn collect_rust_body(
     node: Node<'_>,
     rel_path: &str,
     source: &str,
-    mod_stack: &mut Vec<String>,
+    mod_stack: &[String],
     in_cfg_test: bool,
     out: &mut FileExtraction,
 ) {
@@ -240,7 +197,7 @@ fn inspect_rust_node(
     node: Node<'_>,
     rel_path: &str,
     source: &str,
-    mod_stack: &mut Vec<String>,
+    mod_stack: &[String],
     in_cfg_test: bool,
     out: &mut FileExtraction,
 ) -> Walk {
@@ -265,12 +222,12 @@ fn inspect_rust_node(
                         specifier: segs.join("::"),
                         local_binding: None,
                         reexport_symbol: None,
-                        in_mod_path: mod_stack.clone(),
+                        in_mod_path: mod_stack.to_vec(),
                     });
                 }
                 out.scoped_paths.push(ScopedPathRef {
                     segments: segs,
-                    in_mod_path: mod_stack.clone(),
+                    in_mod_path: mod_stack.to_vec(),
                 });
             }
             collect_rust_scoped_nested(node, rel_path, source, mod_stack, in_cfg_test, out);
@@ -296,7 +253,7 @@ fn collect_rust_scoped_nested(
     mut node: Node<'_>,
     rel_path: &str,
     source: &str,
-    mod_stack: &mut Vec<String>,
+    mod_stack: &[String],
     in_cfg_test: bool,
     out: &mut FileExtraction,
 ) {

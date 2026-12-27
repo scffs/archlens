@@ -39,10 +39,16 @@ impl ProjectIndex {
             if pf.language == Language::Rust {
                 // Files supplied directly or by custom parsers have no saved Rust syntax facts.
                 let extra = rust_symbols.remove(&pf.path).unwrap_or_else(|| {
-                    std::fs::read_to_string(root.join(&pf.path))
-                        .map_or_default(|source| extract_rust_resolution_symbols(&source))
+                    std::fs::read_to_string(root.join(&pf.path)).map_or_default(|source| {
+                        extract_rust_resolution_symbols(&source, &pf.raw_imports)
+                    })
                 });
                 decl_set.extend(extra.extra_decls);
+                if !extra.local_bindings.is_empty() {
+                    index
+                        .rust_local_bindings
+                        .insert(pf.path.clone(), extra.local_bindings);
+                }
                 if !extra.aliased_reexports.is_empty() {
                     rust_aliased_reexports.insert(pf.path.clone(), extra.aliased_reexports);
                 }
