@@ -8,6 +8,8 @@ use crate::parser::syntax::{
     LanguageParser, Walk, count_non_empty_lines, node_text, parse_tree, walk_tree,
 };
 
+pub(crate) use crate::rust_use::collect_path_segments;
+
 pub struct RustParser;
 
 struct RustWalkState {
@@ -306,22 +308,14 @@ fn collect_use_declaration(node: Node<'_>, source: &str, imports: &mut Vec<RawIm
     let line = node.start_position().row + 1;
 
     if let Some(arg) = node.child_by_field_name("argument") {
-        let mut expanded = Vec::new();
-        expand_use_tree(arg, source, &[], &mut expanded);
-        for spec in expanded {
-            if !spec.is_empty() {
-                let symbols = spec
-                    .rsplit("::")
-                    .next()
-                    .map_or_else(Vec::new, symbol_hint_from_last);
-                imports.push(RawImport {
-                    specifier: spec,
-                    kind: import_kind,
-                    line,
-                    symbols,
-                });
-            }
-        }
+        crate::rust_use::for_each_use(arg, source, |segments, _, _| {
+            imports.push(RawImport {
+                specifier: segments.join("::"),
+                kind: import_kind,
+                line,
+                symbols: extract_symbol_hint(segments),
+            });
+        });
     }
 }
 
@@ -335,78 +329,6 @@ fn symbol_hint_from_last(last: &str) -> Vec<String> {
         return Vec::new();
     }
     vec![last.to_string()]
-}
-
-fn expand_use_tree(node: Node<'_>, source: &str, prefix: &[String], out: &mut Vec<String>) {
-    match node.kind() {
-        "identifier" | "crate" | "super" | "self" => {
-            let seg = node_text(node, source).trim().to_string();
-            let mut path = prefix.to_vec();
-            if seg == "self" && !path.is_empty() {
-                out.push(path.join("::"));
-            } else {
-                path.push(seg);
-                out.push(path.join("::"));
-            }
-        }
-        "scoped_identifier" => {
-            let mut path = prefix.to_vec();
-            collect_path_segments(node, source, &mut path);
-            out.push(path.join("::"));
-        }
-        "use_as_clause" => {
-            if let Some(path_node) = node.child_by_field_name("path") {
-                expand_use_tree(path_node, source, prefix, out);
-            }
-        }
-        "use_wildcard" => {
-            let mut path = prefix.to_vec();
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                collect_path_segments(child, source, &mut path);
-            }
-            if !path.is_empty() {
-                path.push("*".to_string());
-                out.push(path.join("::"));
-            }
-        }
-        "scoped_use_list" => {
-            let mut new_prefix = prefix.to_vec();
-            if let Some(path_node) = node.child_by_field_name("path") {
-                collect_path_segments(path_node, source, &mut new_prefix);
-            }
-            if let Some(list_node) = node.child_by_field_name("list") {
-                expand_use_tree(list_node, source, &new_prefix, out);
-            }
-        }
-        "use_list" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                expand_use_tree(child, source, prefix, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn collect_path_segments(node: Node<'_>, source: &str, out: &mut Vec<String>) {
-    match node.kind() {
-        "identifier" | "crate" | "super" | "self" | "type_identifier" => {
-            let seg = node_text(node, source).trim();
-            if !seg.is_empty() {
-                out.push(seg.to_string());
-            }
-        }
-        "scoped_identifier" | "scoped_type_identifier" => {
-            if let Some(path_node) = node.child_by_field_name("path") {
-                collect_path_segments(path_node, source, out);
-            }
-            if let Some(name_node) = node.child_by_field_name("name") {
-                collect_path_segments(name_node, source, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 pub(crate) fn is_rust_path_candidate(first: &str) -> bool {
