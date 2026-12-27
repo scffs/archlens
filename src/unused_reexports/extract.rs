@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::language::Language;
 use crate::parser::js_ts::{extract_vue_script_blocks, ts_language_for_path};
 use crate::parser::rust::{collect_path_segments, is_cfg_test_attr, is_rust_path_candidate};
-use crate::parser::{node_text, parse_tree, unquote};
+use crate::parser::{Walk, node_text, parse_tree, unquote, walk_tree};
 
 #[derive(Debug, Clone)]
 pub(super) struct ReExportItem {
@@ -169,10 +169,23 @@ fn collect_rust_body(
     in_cfg_test: bool,
     out: &mut FileExtraction,
 ) {
+    walk_tree(node, |child| {
+        inspect_rust_node(child, rel_path, source, mod_stack, in_cfg_test, out)
+    });
+}
+
+fn inspect_rust_node(
+    node: Node<'_>,
+    rel_path: &str,
+    source: &str,
+    mod_stack: &mut Vec<String>,
+    in_cfg_test: bool,
+    out: &mut FileExtraction,
+) -> Walk {
     match node.kind() {
         "use_declaration" => {
             collect_rust_use(node, rel_path, source, mod_stack, in_cfg_test, out);
-            return;
+            return Walk::SkipChildren;
         }
         "scoped_identifier" | "scoped_type_identifier" => {
             let mut segs = Vec::new();
@@ -199,14 +212,14 @@ fn collect_rust_body(
                 });
             }
             collect_rust_scoped_nested(node, rel_path, source, mod_stack, in_cfg_test, out);
-            return;
+            return Walk::SkipChildren;
         }
         "identifier" | "type_identifier" => {
             let text = node_text(node, source).trim();
             if !text.is_empty() {
                 record_local_ident(out, mod_stack, text);
             }
-            return;
+            return Walk::SkipChildren;
         }
         "token_tree" => {
             collect_rust_token_tree_paths(node, source, mod_stack, out);
@@ -214,10 +227,7 @@ fn collect_rust_body(
         _ => {}
     }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_rust_body(child, rel_path, source, mod_stack, in_cfg_test, out);
-    }
+    Walk::Descend
 }
 
 fn collect_rust_scoped_nested(
@@ -524,17 +534,19 @@ fn extract_js_ts(
         return Ok(out);
     };
 
-    walk_js_node(tree.root_node(), rel_path, source, line_offset, &mut out);
+    walk_tree(tree.root_node(), |node| {
+        inspect_js_node(node, rel_path, source, line_offset, &mut out)
+    });
     Ok(out)
 }
 
-fn walk_js_node(
+fn inspect_js_node(
     node: Node<'_>,
     rel_path: &str,
     source: &str,
     line_offset: usize,
     out: &mut FileExtraction,
-) {
+) -> Walk {
     match node.kind() {
         "import_statement" => {
             if let Some(src) = node.child_by_field_name("source") {
@@ -549,7 +561,7 @@ fn walk_js_node(
                     });
                 }
             }
-            return;
+            return Walk::SkipChildren;
         }
         "export_statement" => {
             if let Some(src) = node.child_by_field_name("source") {
@@ -557,7 +569,7 @@ fn walk_js_node(
                 if !specifier.is_empty() {
                     collect_js_reexport(node, rel_path, &specifier, source, line_offset, out);
                 }
-                return;
+                return Walk::SkipChildren;
             }
         }
         "member_expression" | "nested_identifier" => {
@@ -571,7 +583,7 @@ fn walk_js_node(
                     node_text(obj, source).trim(),
                     node_text(prop, source).trim(),
                 );
-                return;
+                return Walk::SkipChildren;
             }
         }
         "nested_type_identifier" => {
@@ -585,7 +597,7 @@ fn walk_js_node(
                     node_text(module, source).trim(),
                     node_text(name, source).trim(),
                 );
-                return;
+                return Walk::SkipChildren;
             }
         }
         "identifier" | "shorthand_property_identifier" => {
@@ -593,15 +605,12 @@ fn walk_js_node(
             if !text.is_empty() {
                 out.opaque_ident_uses.insert(text.to_string());
             }
-            return;
+            return Walk::SkipChildren;
         }
         _ => {}
     }
 
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_js_node(child, rel_path, source, line_offset, out);
-    }
+    Walk::Descend
 }
 
 fn collect_js_import_names(import_node: Node<'_>, source: &str) -> (Vec<String>, Option<String>) {

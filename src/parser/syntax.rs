@@ -1,4 +1,4 @@
-use tree_sitter::{Language, Parser, Tree};
+use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::domain::model::ParsedFile;
 use crate::error::{ArchLensError, Result};
@@ -21,6 +21,34 @@ pub(crate) fn parse_tree(
             message: err.to_string(),
         })?;
     Ok(parser.parse(source, None))
+}
+
+pub(crate) enum Walk {
+    Descend,
+    SkipChildren,
+}
+
+/// Visit a subtree in source order without growing the call stack with expression depth.
+/// A visitor that consumes a whole construct can skip its children.
+pub(crate) fn walk_tree(root: Node<'_>, mut visit: impl FnMut(Node<'_>) -> Walk) {
+    let mut cursor = root.walk();
+    loop {
+        if let Walk::Descend = visit(cursor.node())
+            && cursor.goto_first_child()
+        {
+            continue;
+        }
+        // Move to the next sibling, climbing until one exists or the subtree ends.
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if cursor.goto_parent() {
+                continue;
+            }
+            return;
+        }
+    }
 }
 
 /// Count non-empty lines of code.

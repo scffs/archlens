@@ -4,7 +4,9 @@ use crate::domain::model::{
     ImportKind, Language, ParsedFile, RawImport, SymbolCounts, SymbolDecl, SymbolKind, Visibility,
 };
 use crate::error::Result;
-use crate::parser::syntax::{LanguageParser, count_non_empty_lines, node_text, parse_tree};
+use crate::parser::syntax::{
+    LanguageParser, Walk, count_non_empty_lines, node_text, parse_tree, walk_tree,
+};
 
 pub struct PythonParser;
 
@@ -16,7 +18,7 @@ impl LanguageParser for PythonParser {
         if let Some(tree) = parse_tree(&tree_sitter_python::LANGUAGE.into(), "python", source)? {
             let root = tree.root_node();
             collect_top_level_symbols(root, source, &mut declarations);
-            collect_all_imports(root, source, &mut raw_imports);
+            walk_tree(root, |node| inspect_import(node, source, &mut raw_imports));
         }
 
         let symbols = SymbolCounts::from_declarations(&declarations);
@@ -111,7 +113,7 @@ fn is_abstract_python_class(class_node: Node<'_>, source: &str) -> bool {
     false
 }
 
-fn collect_all_imports(node: Node<'_>, source: &str, imports: &mut Vec<RawImport>) {
+fn inspect_import(node: Node<'_>, source: &str, imports: &mut Vec<RawImport>) -> Walk {
     match node.kind() {
         "import_statement" => {
             let line = node.start_position().row + 1;
@@ -202,13 +204,7 @@ fn collect_all_imports(node: Node<'_>, source: &str, imports: &mut Vec<RawImport
                 }
             }
         }
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.child_count() > 0 {
-                    collect_all_imports(child, source, imports);
-                }
-            }
-        }
+        _ => return Walk::Descend,
     }
+    Walk::SkipChildren
 }
