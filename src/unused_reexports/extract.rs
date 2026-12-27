@@ -95,7 +95,69 @@ fn extract_rust(rel_path: &str, source: &str) -> Result<FileExtraction> {
         false,
         &mut out,
     );
+    resolve_use_aliases(&mut out.rust_refs);
     Ok(out)
+}
+
+/// Resolve imports after collecting the entire module. Keep the original
+/// spelling in the public report.
+fn resolve_use_aliases(references: &mut Vec<RustRef>) {
+    let mut bindings = HashMap::<(&[String], &str), Option<usize>>::new();
+    for (index, reference) in references.iter().enumerate() {
+        if let Some(name) = reference.local_binding.as_deref() {
+            // Different block-local imports can use the same name.
+            bindings
+                .entry((&reference.in_mod_path, name))
+                .and_modify(|previous| *previous = None)
+                .or_insert(Some(index));
+        }
+    }
+
+    let mut dependents = HashMap::<usize, Vec<usize>>::new();
+    let mut ready = Vec::new();
+    for (index, reference) in references.iter().enumerate() {
+        if reference.local_binding.is_none() && !reference.specifier.ends_with("::*") {
+            continue;
+        }
+        let first = reference.specifier.split("::").next().unwrap_or_default();
+        let key = (reference.in_mod_path.as_slice(), first);
+        if let Some(&Some(parent)) = bindings.get(&key) {
+            dependents.entry(parent).or_default().push(index);
+        } else {
+            ready.push(index);
+        }
+    }
+
+    // Every import has at most one prefix. Visit each once, in dependency
+    // order. Cycles have no resolved root and retain their original paths.
+    while let Some(parent) = ready.pop() {
+        if let Some(children) = dependents.remove(&parent) {
+            for child in children {
+                qualify_use(references, parent, child);
+                ready.push(child);
+            }
+        }
+    }
+}
+
+fn qualify_use(references: &mut Vec<RustRef>, parent: usize, child: usize) {
+    let binding = &references[parent];
+    let import = &references[child];
+    let path = match import.specifier.split_once("::") {
+        Some((_, tail)) => format!("{}::{tail}", binding.specifier),
+        None => binding.specifier.clone(),
+    };
+    if let Some(name) = &binding.reexport_symbol {
+        // The alias is itself a re-export. Only a live forwarding chain
+        // should count it as used.
+        references.push(RustRef {
+            specifier: format!("self::{name}"),
+            local_binding: None,
+            reexport_symbol: import.reexport_symbol.clone(),
+            in_mod_path: import.in_mod_path.clone(),
+        });
+    }
+    references[child].specifier = path;
 }
 
 fn walk_rust_items(
