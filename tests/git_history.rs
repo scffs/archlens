@@ -85,6 +85,10 @@ fn temporal_coupling_limit_uses_a_stable_order_for_tied_pairs() {
 
     let config = AnalysisConfig::new(&subproject);
     let report = analyze(&config).expect("analyze Git fixture");
+    let group = &report.view("modules").expect("modules view").nodes[0];
+    assert_eq!(group.commits, 4 * names.len());
+    assert_eq!(group.top_author, "Alice");
+    assert!((group.top_author_share - 0.5).abs() < f64::EPSILON);
     let history = report.git.expect("Git history");
     assert_eq!(history.commits_analyzed, 4);
     assert_eq!(history.active_files, names.len());
@@ -403,4 +407,60 @@ fn cli_history_uses_the_analyzed_subproject_even_when_called_by_a_git_hook() {
     let metrics = report.file_graph.files[0].git.as_ref().unwrap();
     assert_eq!(metrics.top_author, "Alice");
     assert_eq!(metrics.commits, 1);
+}
+
+#[test]
+fn folder_ownership_counts_contributors_who_never_lead_a_file() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path();
+    git(root, &["init", "--quiet"]);
+    fs::create_dir(root.join("core")).expect("create folder");
+    let files = ["core/a.ts", "core/b.ts"];
+    for (name, paths, revisions) in [
+        ("Alice", &files[..1], 3),
+        ("Bob", &files[1..], 3),
+        ("Chris", &files[..], 2),
+    ] {
+        let author = format!("{name} <{name}@example.invalid>");
+        for version in 0..revisions {
+            for path in paths {
+                fs::write(
+                    root.join(path),
+                    format!("export const value = '{name}{version}';\n"),
+                )
+                .expect("write source");
+            }
+            git(root, &["add", "--", "core"]);
+            git(
+                root,
+                &["commit", "--quiet", "--author", &author, "-m", "edit"],
+            );
+        }
+    }
+
+    let report = analyze(&AnalysisConfig::new(root)).expect("analyze history");
+    let core = &report.view("folders-d1").expect("folder view").nodes[0];
+    assert_eq!(core.commits, 10);
+    assert_eq!(core.top_author, "Chris");
+    assert!((core.top_author_share - 0.4).abs() < f64::EPSILON);
+    let files = &report.view("files").expect("files view").nodes;
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].top_author, "Alice");
+    assert_eq!(files[1].top_author, "Bob");
+    assert!(
+        files
+            .iter()
+            .all(|node| (node.top_author_share - 0.6).abs() < f64::EPSILON)
+    );
+
+    // A caller can still limit the history window when enriching an existing graph.
+    let mut graph = report.file_graph;
+    let recent =
+        archlens::git::analyze_git_history(root, &mut graph, 180, 2).expect("recent edits");
+    assert_eq!((recent.commits_analyzed, recent.active_files), (2, 2));
+    for file in graph.files {
+        let metrics = file.git.expect("edits by Chris");
+        assert_eq!(metrics.top_author, "Chris");
+        assert_eq!(metrics.commits, 2);
+    }
 }

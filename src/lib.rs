@@ -84,7 +84,7 @@ pub fn analyze_with_plugins(
     );
 
     let git_analysis = if config.git.enabled {
-        git::analyze_git_history(
+        git::analyze_history(
             &canonical_root,
             &mut file_graph,
             config.git.lookback_days,
@@ -98,6 +98,9 @@ pub fn analyze_with_plugins(
 }
 
 /// Analyze an already-constructed `FileGraph` (useful for custom pipelines and unit tests).
+///
+/// For supplied graphs, group ownership uses each file's reported primary contributor.
+/// Use [`analyze`] to include all contributors from Git history.
 pub fn analyze_file_graph(
     root: &std::path::Path,
     file_graph: &FileGraph,
@@ -122,7 +125,7 @@ pub fn analyze_file_graph_with_plugins(
 fn analyze_file_graph_with_git(
     root: &std::path::Path,
     file_graph: FileGraph,
-    git: Option<GitAnalysis>,
+    git: Option<git::History>,
     config: &AnalysisConfig,
     plugins: &AnalysisPlugins<'_>,
 ) -> Result<AnalysisReport> {
@@ -136,13 +139,14 @@ fn analyze_file_graph_with_git(
     let views: Vec<ArchitectureView> = projections
         .iter()
         .map(|proj| {
-            domain::analyzer::analyze_view(
+            domain::analyzer::analyze_view_with_contributors(
                 &file_graph,
                 proj,
                 config.main_sequence_band,
                 config.sdp_tolerance,
                 &file_clusters,
                 &rule_violations,
+                git.as_ref().map(|history| &history.contributors),
             )
         })
         .collect();
@@ -185,7 +189,7 @@ fn analyze_file_graph_with_git(
         default_view,
         views,
         file_graph,
-        git,
+        git: git.map(|history| history.summary),
         misplaced_files,
         rule_violations,
         baseline_diff: None,

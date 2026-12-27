@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::domain::metrics::round4;
 pub use crate::domain::model::{GitAnalysis, TemporalCoupling};
 
-use crate::domain::model::{FileGitMetrics, FileGraph};
+use crate::domain::model::{FileContributors, FileGitMetrics, FileGraph};
 use crate::git::history::{HistoryLog, HistoryRecord};
 
 const MAX_FILES_PER_COCHANGE_COMMIT: usize = 25;
@@ -31,6 +31,20 @@ pub fn analyze_git_history(
     lookback_days: u32,
     max_commits: usize,
 ) -> Option<GitAnalysis> {
+    analyze_history(root, graph, lookback_days, max_commits).map(|history| history.summary)
+}
+
+pub(crate) struct History {
+    pub summary: GitAnalysis,
+    pub contributors: FileContributors,
+}
+
+pub(crate) fn analyze_history(
+    root: &Path,
+    graph: &mut FileGraph,
+    lookback_days: u32,
+    max_commits: usize,
+) -> Option<History> {
     let history = HistoryLog::read(root, lookback_days, max_commits)?;
     let file_index: HashMap<&str, usize> = graph
         .files
@@ -205,8 +219,9 @@ pub fn analyze_git_history(
     temporal_couplings.truncate(MAX_TEMPORAL_COUPLINGS);
 
     let active_files = acc.len();
+    let mut contributors = FileContributors::new();
     for (idx, file) in graph.files.iter_mut().enumerate() {
-        if let Some(a) = acc.get(&idx) {
+        if let Some(a) = acc.remove(&idx) {
             let (top_author, top_count) = a
                 .authors
                 .iter()
@@ -234,14 +249,21 @@ pub fn analyze_git_history(
                 days_since_last_change,
                 hotspot_score: hotspot_map.get(&idx).copied().unwrap_or(0.0),
             });
+            // The file summary already covers every touch when one person made them all.
+            if top_count != a.commits {
+                contributors.insert(idx, a.authors);
+            }
         }
     }
 
-    Some(GitAnalysis {
-        lookback_days,
-        commits_analyzed,
-        active_files,
-        temporal_couplings,
+    Some(History {
+        summary: GitAnalysis {
+            lookback_days,
+            commits_analyzed,
+            active_files,
+            temporal_couplings,
+        },
+        contributors,
     })
 }
 
