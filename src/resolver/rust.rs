@@ -561,7 +561,21 @@ fn resolve_module_segments_with_tail<'a>(
     base_dir: &str,
     segments: &'a [&'a str],
 ) -> Option<(String, &'a [&'a str])> {
-    for len in (1..=segments.len()).rev() {
+    // Probing every prefix copies a quadratic number of bytes. Budget
+    // direct probes by index size so short paths never scan a wide workspace.
+    let mut prefix_limit = index.known_files.len().isqrt().max(32);
+    if segments.len() >= prefix_limit {
+        // A real module can exceed the direct budget, but every identifier
+        // contributes at least one byte to its filename. Custom paths with
+        // relative components must be normalized by join_posix first.
+        prefix_limit = if segments.iter().any(|name| name.contains(['.', '/'])) {
+            segments.len()
+        } else {
+            index.known_files.iter().map(String::len).max()?
+        };
+    }
+    let depth = segments.len().min(prefix_limit);
+    for len in (1..=depth).rev() {
         let sub = segments[..len].join("/");
         let file_candidate = join_posix(base_dir, &format!("{sub}.rs"));
         if index.known_files.contains(&file_candidate) {

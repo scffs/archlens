@@ -122,6 +122,44 @@ fn keeps_a_production_module_with_the_same_name_as_a_nested_test_module() {
 }
 
 #[test]
+fn rust_module_lookup_preserves_long_tails_and_deep_module_priority() {
+    let mut index = ProjectIndex::default();
+    let module = format!("{}leaf", "feature/".repeat(48));
+    let nested = format!("src/{module}/mod.rs");
+    let direct = format!("src/{module}.rs");
+    index
+        .known_files
+        .extend(["src/lib.rs".into(), "src/feature.rs".into(), nested.clone()]);
+    let suffix = format!("{}Item", "inner::".repeat(4096));
+    let path = format!("crate::{}::{suffix}::*", module.replace('/', "::"));
+    let expected: Vec<_> = suffix.split("::").map(str::to_owned).collect();
+    assert_eq!(
+        resolve_rust_import_with_tail(&index, "src/lib.rs", &path),
+        Some((nested, expected.clone(), true))
+    );
+    index.known_files.insert(direct.clone());
+    assert_eq!(
+        resolve_rust_import_with_tail(&index, "src/lib.rs", &path),
+        Some((direct, expected, true))
+    );
+}
+
+#[test]
+fn rust_module_lookup_keeps_normalization_for_custom_specifiers() {
+    let mut index = ProjectIndex::default();
+    index.known_files.insert("src/model.rs".into());
+    let path = format!("self::{}model::Record", "nested::..::".repeat(21));
+    assert_eq!(
+        resolve_rust_import_with_tail(&index, "src/lib.rs", &path),
+        Some((
+            "src/model.rs".to_string(),
+            vec!["Record".to_string()],
+            false
+        ))
+    );
+}
+
+#[test]
 fn resolve_rust_import_with_tail_handles_empty_self_super_bin_and_integration_roots() {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path();
