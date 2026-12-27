@@ -1374,3 +1374,85 @@ fn rust_external_test_modules_are_callers_only_including_their_children() {
     assert_eq!(report.unused.len(), 1);
     assert_eq!(report.unused[0].symbol, "Result");
 }
+
+#[test]
+fn rust_matches_qualified_reexports_in_later_files_without_mixing_siblings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        "mod caller; mod facade; mod source;\n",
+    );
+    write(
+        dir.path(),
+        "src/caller.rs",
+        r"
+        use crate::facade::visible as selected;
+        fn read() {
+            selected::Item::new();
+            crate::facade::Alias::new();
+        }
+        ",
+    );
+    write(
+        dir.path(),
+        "src/facade.rs",
+        r"
+        pub mod hidden { pub use crate::source::Item; }
+        pub mod visible { pub use crate::source::Item; }
+        pub use crate::source::first::Value as Alias;
+        pub use crate::source::second::Value as Other;
+        ",
+    );
+    write(
+        dir.path(),
+        "src/source.rs",
+        r"
+        pub struct Item;
+        impl Item { pub fn new() -> Self { Self } }
+        pub mod first { pub use super::Item as Value; }
+        pub mod second { pub use super::Item as Value; }
+        ",
+    );
+
+    let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).expect("scan succeeds");
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| (item.module_path.join("::"), item.symbol.as_str()))
+        .collect();
+    assert_eq!(
+        unused,
+        [
+            ("hidden".into(), "Item"),
+            (String::new(), "Other"),
+            ("second".into(), "Value"),
+        ]
+    );
+}
+
+#[test]
+fn rust_counts_qualified_uses_through_an_alias_of_the_current_module() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        r"
+        pub struct Item;
+        pub struct Other;
+        pub mod facade {
+            pub use crate::{Item, Other};
+            use crate::facade as home;
+            pub fn make() -> home::Item { home::Item }
+        }
+        ",
+    );
+
+    let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).expect("scan succeeds");
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| item.symbol.as_str())
+        .collect();
+    assert_eq!(unused, ["Other"]);
+}
