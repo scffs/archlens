@@ -1,4 +1,4 @@
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 use crate::domain::model::{
     ImportKind, Language, ParsedFile, RawImport, SymbolCounts, SymbolDecl, SymbolKind, Visibility,
@@ -20,6 +20,16 @@ struct RustWalkState {
 
 impl LanguageParser for RustParser {
     fn parse(&self, rel_path: &str, source: &str, include_tests: bool) -> Result<ParsedFile> {
+        Self::parse_with_tree(rel_path, source, include_tests).map(|(parsed, _)| parsed)
+    }
+}
+
+impl RustParser {
+    pub(crate) fn parse_with_tree(
+        rel_path: &str,
+        source: &str,
+        include_tests: bool,
+    ) -> Result<(ParsedFile, Option<Tree>)> {
         let mut state = RustWalkState {
             include_tests,
             imports: Vec::new(),
@@ -28,13 +38,14 @@ impl LanguageParser for RustParser {
             implemented_traits: Vec::new(),
         };
 
-        if let Some(tree) = parse_tree(&tree_sitter_rust::LANGUAGE.into(), "rust", source)? {
+        let tree = parse_tree(&tree_sitter_rust::LANGUAGE.into(), "rust", source)?;
+        if let Some(tree) = &tree {
             walk_items(tree.root_node(), source, &mut state);
         }
 
         let symbols = SymbolCounts::from_declarations(&state.declarations);
 
-        Ok(ParsedFile {
+        let parsed = ParsedFile {
             path: rel_path.to_string(),
             language: Language::Rust,
             loc: count_non_empty_lines(source),
@@ -43,7 +54,8 @@ impl LanguageParser for RustParser {
             raw_imports: state.imports,
             cfg_test_mods: state.cfg_test_mods,
             implemented_traits: state.implemented_traits,
-        })
+        };
+        Ok((parsed, tree))
     }
 }
 

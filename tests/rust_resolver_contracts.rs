@@ -1,8 +1,8 @@
 use std::{fs, path::Path};
 
-use archlens::parser::parse_source;
-use archlens::resolver::ProjectIndex;
+use archlens::parser::{parse_file, parse_source};
 use archlens::resolver::rust::resolve_rust_import_with_tail;
+use archlens::resolver::{ProjectIndex, resolve_file_graph};
 use archlens::{AnalysisConfig, ImportKind, Language, analyze};
 
 fn write_fixture(root: &Path, files: &[(&str, &str)]) {
@@ -287,6 +287,29 @@ fn resolves_rust_type_aliases_consts_statics_macros_and_aliased_reexports() {
     let mut config = AnalysisConfig::new(root);
     config.git.enabled = false;
     let graph = analyze(&config).expect("analyze Rust crate").file_graph;
+
+    // Callers that supply parsed files directly must resolve the same aliases
+    // and extra declarations as an end-to-end scan.
+    let parsed: Vec<_> = graph
+        .files
+        .iter()
+        .map(|file| {
+            parse_file(
+                &root.join(&file.path),
+                &file.path,
+                file.language,
+                config.include_tests,
+            )
+            .expect("parse Rust source")
+        })
+        .collect();
+    let standalone = resolve_file_graph(
+        root,
+        &parsed,
+        config.include_mod_decls,
+        config.include_tests,
+    );
+    assert_eq!(standalone.edges, graph.edges);
 
     let consumer_node = graph
         .files

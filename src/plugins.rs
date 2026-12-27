@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::domain::model::ParsedFile;
@@ -6,8 +6,13 @@ pub use crate::domain::projection::ViewProvider;
 use crate::error::Result;
 use crate::language::Language;
 use crate::parser::{self, LanguageParser, builtin_parser};
-use crate::resolver::ImportResolver;
+use crate::resolver::{ImportResolver, rust};
 use crate::scanner::{self, ScannedFile};
+
+pub(crate) struct ParsedSources {
+    pub(crate) files: Vec<ParsedFile>,
+    pub(crate) rust_symbols: HashMap<String, rust::RustResolutionSymbols>,
+}
 
 /// Extensions supplied by the caller for a single analysis pipeline.
 #[derive(Default)]
@@ -121,15 +126,19 @@ impl<'a> AnalysisPlugins<'a> {
         &self,
         scanned: Vec<ScannedFile>,
         include_tests: bool,
-    ) -> Result<Vec<ParsedFile>> {
-        let mut parsed_files = Vec::with_capacity(scanned.len());
+    ) -> Result<ParsedSources> {
+        let mut files = Vec::with_capacity(scanned.len());
+        let mut rust_symbols = HashMap::new();
         if self.parsers.is_empty() && self.sources.is_empty() {
             scanner::process_sources(
                 &scanned,
-                |file, source| {
-                    parser::parse_source(&file.rel_path, source, file.language, include_tests)
+                |file, source| parse_builtin(file, source, include_tests),
+                |_, (parsed, symbols)| {
+                    if let Some(symbols) = symbols {
+                        rust_symbols.insert(parsed.path.clone(), symbols);
+                    }
+                    files.push(parsed);
                 },
-                |_, parsed| parsed_files.push(parsed),
             )?;
         } else {
             // Caller-supplied parsers can keep thread-local state and need not be Sync.
@@ -143,10 +152,13 @@ impl<'a> AnalysisPlugins<'a> {
                 // Source identity comes from discovery. Parsers supply the file's syntax facts.
                 parsed.path = file.rel_path;
                 parsed.language = file.language;
-                parsed_files.push(parsed);
+                files.push(parsed);
             }
         }
-        Ok(parsed_files)
+        Ok(ParsedSources {
+            files,
+            rust_symbols,
+        })
     }
 
     fn parser(&self, language: Language, path: &Path) -> &dyn LanguageParser {
@@ -156,6 +168,27 @@ impl<'a> AnalysisPlugins<'a> {
         source_parser
             .or_else(|| self.parsers.get(&language).copied())
             .unwrap_or_else(|| builtin_parser(language))
+    }
+}
+
+fn parse_builtin(
+    file: &ScannedFile,
+    source: &str,
+    include_tests: bool,
+) -> Result<(ParsedFile, Option<rust::RustResolutionSymbols>)> {
+    let path = &file.rel_path;
+    if file.language == Language::Rust {
+        // Extract both sets of facts from the same source snapshot. Drop the
+        // tree here so workers never queue whole syntax trees.
+        let (parsed, tree) =
+            parser::rust::RustParser::parse_with_tree(path, source, include_tests)?;
+        let symbols = rust::symbols_from_tree(tree.as_ref(), source);
+        Ok((parsed, Some(symbols)))
+    } else {
+        Ok((
+            parser::parse_source(path, source, file.language, include_tests)?,
+            None,
+        ))
     }
 }
 

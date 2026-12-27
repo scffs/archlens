@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
 
 use crate::domain::model::{ImportKind, RawImport};
 use crate::paths::{join_posix, parent_dir, path_is_under};
@@ -24,15 +24,19 @@ pub(crate) struct RustResolutionSymbols {
 /// (concrete `type` aliases, `const`, `static`, `macro_rules!`) and aliased `pub use ... as Alias`
 /// entries without altering `ParsedFile::declarations` or `ParsedFile::raw_imports`.
 pub(crate) fn extract_rust_resolution_symbols(source: &str) -> RustResolutionSymbols {
-    let mut out = RustResolutionSymbols::default();
     let mut parser = Parser::new();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .is_err()
     {
-        return out;
+        return RustResolutionSymbols::default();
     }
-    if let Some(tree) = parser.parse(source, None) {
+    symbols_from_tree(parser.parse(source, None).as_ref(), source)
+}
+
+pub(crate) fn symbols_from_tree(tree: Option<&Tree>, source: &str) -> RustResolutionSymbols {
+    let mut out = RustResolutionSymbols::default();
+    if let Some(tree) = tree {
         walk_resolution_symbols(tree.root_node(), source, &mut out);
     }
     out

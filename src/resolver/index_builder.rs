@@ -14,7 +14,7 @@ impl ProjectIndex {
     /// Build a repository index from `root` and the list of parsed source files.
     pub fn build(root: &Path, parsed_files: &[ParsedFile]) -> Self {
         let resolvers = BuiltinResolvers::new(root);
-        Self::build_for_files(root, parsed_files.iter(), |file| {
+        Self::build_for_files(root, parsed_files.iter(), HashMap::new(), |file| {
             resolvers.for_language(file.language)
         })
     }
@@ -22,6 +22,7 @@ impl ProjectIndex {
     pub(super) fn build_for_files<'a, 'r>(
         root: &Path,
         parsed_files: impl Iterator<Item = &'a ParsedFile> + Clone,
+        mut rust_symbols: HashMap<String, rust::RustResolutionSymbols>,
         resolver_for: impl Fn(&ParsedFile) -> &'r dyn ImportResolver,
     ) -> Self {
         let mut index = Self::from_paths(
@@ -35,10 +36,12 @@ impl ProjectIndex {
         for pf in parsed_files.clone() {
             let mut decl_set: HashSet<String> =
                 pf.declarations.iter().map(|d| d.name.clone()).collect();
-            if pf.language == Language::Rust
-                && let Ok(source) = std::fs::read_to_string(root.join(&pf.path))
-            {
-                let extra = extract_rust_resolution_symbols(&source);
+            if pf.language == Language::Rust {
+                // Files supplied directly or by custom parsers have no saved Rust syntax facts.
+                let extra = rust_symbols.remove(&pf.path).unwrap_or_else(|| {
+                    std::fs::read_to_string(root.join(&pf.path))
+                        .map_or_default(|source| extract_rust_resolution_symbols(&source))
+                });
                 decl_set.extend(extra.extra_decls);
                 if !extra.aliased_reexports.is_empty() {
                     rust_aliased_reexports.insert(pf.path.clone(), extra.aliased_reexports);
