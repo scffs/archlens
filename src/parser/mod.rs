@@ -10,8 +10,8 @@ use std::path::Path;
 use crate::domain::model::{Language, ParsedFile};
 use crate::error::{ArchLensError, Result};
 
-pub(crate) use self::syntax::parse_tree;
 pub use self::syntax::{LanguageParser, count_non_empty_lines, node_text, unquote};
+pub(crate) use self::syntax::{Walk, parse_tree, walk_tree};
 
 /// Parse a source file on disk according to its detected language.
 pub fn parse_file(

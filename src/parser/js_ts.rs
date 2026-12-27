@@ -7,7 +7,7 @@ use crate::domain::model::{
 };
 use crate::error::Result;
 use crate::parser::syntax::{
-    LanguageParser, count_non_empty_lines, node_text, parse_tree, unquote,
+    LanguageParser, Walk, count_non_empty_lines, node_text, parse_tree, unquote, walk_tree,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -347,7 +347,12 @@ fn walk_program(root: Node<'_>, source: &str, line_offset: usize, state: &mut Js
         inspect_top_level(child, source, line_offset, state);
     }
 
-    collect_dynamic_imports(root, source, line_offset, &mut state.imports);
+    walk_tree(root, |node| {
+        if node.kind() == "call_expression" {
+            inspect_call(node, source, line_offset, &mut state.imports);
+        }
+        Walk::Descend
+    });
 }
 
 fn inspect_top_level(node: Node<'_>, source: &str, line_offset: usize, state: &mut JsWalkState) {
@@ -617,15 +622,8 @@ fn is_abstract_type_shape(node: Node<'_>) -> bool {
     }
 }
 
-fn collect_dynamic_imports(
-    node: Node<'_>,
-    source: &str,
-    line_offset: usize,
-    imports: &mut Vec<RawImport>,
-) {
-    if node.kind() == "call_expression"
-        && let Some(func) = node.child_by_field_name("function")
-    {
+fn inspect_call(node: Node<'_>, source: &str, line_offset: usize, imports: &mut Vec<RawImport>) {
+    if let Some(func) = node.child_by_field_name("function") {
         let is_dynamic = func.kind() == "import"
             || (func.kind() == "identifier" && node_text(func, source) == "require");
         if is_dynamic
@@ -644,13 +642,6 @@ fn collect_dynamic_imports(
                     symbols: Vec::new(),
                 });
             }
-        }
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.child_count() > 0 || child.kind() == "call_expression" {
-            collect_dynamic_imports(child, source, line_offset, imports);
         }
     }
 }

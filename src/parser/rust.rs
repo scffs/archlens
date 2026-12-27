@@ -4,7 +4,9 @@ use crate::domain::model::{
     ImportKind, Language, ParsedFile, RawImport, SymbolCounts, SymbolDecl, SymbolKind, Visibility,
 };
 use crate::error::Result;
-use crate::parser::syntax::{LanguageParser, count_non_empty_lines, node_text, parse_tree};
+use crate::parser::syntax::{
+    LanguageParser, Walk, count_non_empty_lines, node_text, parse_tree, walk_tree,
+};
 
 pub struct RustParser;
 
@@ -249,8 +251,7 @@ fn handle_mod_item(node: Node<'_>, source: &str, state: &mut RustWalkState) {
 }
 
 fn collect_body_references(node: Node<'_>, source: &str, imports: &mut Vec<RawImport>) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    walk_tree(node, |child| {
         match child.kind() {
             "use_declaration" => collect_use_declaration(child, source, imports),
             "scoped_identifier" | "scoped_type_identifier" => {
@@ -269,10 +270,10 @@ fn collect_body_references(node: Node<'_>, source: &str, imports: &mut Vec<RawIm
                     });
                 }
             }
-            _ if child.child_count() > 0 => collect_body_references(child, source, imports),
-            _ => {}
+            _ => return Walk::Descend,
         }
-    }
+        Walk::SkipChildren
+    });
 }
 
 fn collect_use_declaration(node: Node<'_>, source: &str, imports: &mut Vec<RawImport>) {
