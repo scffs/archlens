@@ -21,6 +21,29 @@ fn propagation_includes_transitive_reachability_and_counts_each_node_once() {
 }
 
 #[test]
+fn propagation_counts_disconnected_paths_entering_a_cycle_or_sharing_a_suffix() {
+    // 0 and 4 enter the same two-node cycle from different sides.
+    // 7 -> 6 -> 5 ends in a self-loop, while 3 has no edges.
+    let edges = [
+        (0, 1),
+        (1, 2),
+        (2, 1),
+        (4, 2),
+        (7, 6),
+        (6, 5),
+        (5, 5),
+        (8, 7),
+        (3, 8),
+    ];
+
+    // Including self, the reachable counts are [3, 2, 2, 1, 3, 1, 2, 3].
+    assert_eq!(
+        compute_propagation_and_nccd(8, &edges),
+        (0.2656, 2.125, 0.81)
+    );
+}
+
+#[test]
 fn propagation_ignores_edges_with_unknown_endpoints() {
     let edges = [(0, 1), (3, 0), (0, 3)];
 
