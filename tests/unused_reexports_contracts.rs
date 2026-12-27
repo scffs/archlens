@@ -152,6 +152,81 @@ pub fn run() {
 }
 
 #[test]
+fn rust_uses_through_public_module_aliases_follow_only_live_exports() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        r"
+        pub mod source { pub use std::io::{Error, ErrorKind}; }
+        pub mod live {
+            pub use short::Error;
+            pub use crate::source as short;
+        }
+        pub mod dead {
+            pub use short::ErrorKind;
+            pub use crate::source as short;
+        }
+        pub fn consume(_: live::Error) {}
+        ",
+    );
+
+    let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).expect("scan succeeds");
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| {
+            (
+                item.module_path[0].as_str(),
+                item.symbol.as_str(),
+                item.specifier.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        unused,
+        [
+            ("source", "ErrorKind", "std::io::ErrorKind"),
+            ("dead", "ErrorKind", "short::ErrorKind"),
+            ("dead", "short", "crate::source"),
+        ]
+    );
+}
+
+#[test]
+fn rust_module_aliases_resolve_chained_and_wildcard_imports_in_their_own_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        r"
+        pub mod source {
+            pub mod first { pub use std::io::{Error, ErrorKind}; }
+            pub mod second { pub use std::fmt::{Error, Write}; }
+        }
+        mod one {
+            use short::Error;
+            use outer::first as short;
+            use crate::source as outer;
+            pub fn read(_: Error) {}
+        }
+        pub mod two {
+            pub use short::*;
+            use crate::source::second as short;
+        }
+        ",
+    );
+
+    let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).expect("scan succeeds");
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| item.symbol.as_str())
+        .collect();
+    assert_eq!(unused, ["ErrorKind"]);
+}
+
+#[test]
 fn rust_tracks_paths_inside_macros_and_multifile_integration_test_roots() {
     let dir = tempfile::tempdir().expect("tempdir");
     write(
