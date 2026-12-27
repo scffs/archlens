@@ -19,6 +19,7 @@ pub mod unused_reexports;
 mod inline_modules;
 mod language;
 mod paths;
+mod rust_use;
 
 use std::collections::BTreeMap;
 
@@ -57,24 +58,13 @@ pub fn analyze_with_plugins(
         .unwrap_or_else(|_| config.root.clone());
 
     let scanned = scanner::scan_repository_with(config, |ext| plugins.language_for_extension(ext))?;
-    let mut parsed_files = Vec::with_capacity(scanned.len());
-    for file in scanned {
-        let mut parsed = parser::parse_file_with(
-            &file.abs_path,
-            &file.rel_path,
-            plugins.parser(file.language, &file.abs_path),
-            config.include_tests,
-        )?;
-        // Source identity comes from discovery. Parsers supply the file's syntax facts.
-        parsed.path = file.rel_path;
-        parsed.language = file.language;
-        parsed_files.push(parsed);
-    }
+    let parsed = plugins.parse_files(scanned, config.include_tests)?;
 
     let resolvers = resolver::BuiltinResolvers::new(&config.root);
     let mut file_graph = resolver::resolve_file_graph_with(
         &config.root,
-        &parsed_files,
+        &parsed.files,
+        parsed.rust_symbols,
         config.include_mod_decls,
         config.include_tests,
         |file| {
@@ -85,7 +75,7 @@ pub fn analyze_with_plugins(
     );
 
     let git_analysis = if config.git.enabled {
-        git::analyze_git_history(
+        git::analyze_history(
             &canonical_root,
             &mut file_graph,
             config.git.lookback_days,
@@ -99,6 +89,9 @@ pub fn analyze_with_plugins(
 }
 
 /// Analyze an already-constructed `FileGraph` (useful for custom pipelines and unit tests).
+///
+/// For supplied graphs, group ownership uses each file's reported primary contributor.
+/// Use [`analyze`] to include all contributors from Git history.
 pub fn analyze_file_graph(
     root: &std::path::Path,
     file_graph: &FileGraph,
@@ -123,7 +116,7 @@ pub fn analyze_file_graph_with_plugins(
 fn analyze_file_graph_with_git(
     root: &std::path::Path,
     file_graph: FileGraph,
-    git: Option<GitAnalysis>,
+    git: Option<git::History>,
     config: &AnalysisConfig,
     plugins: &AnalysisPlugins<'_>,
 ) -> Result<AnalysisReport> {
@@ -137,13 +130,14 @@ fn analyze_file_graph_with_git(
     let views: Vec<ArchitectureView> = projections
         .iter()
         .map(|proj| {
-            domain::analyzer::analyze_view(
+            domain::analyzer::analyze_view_with_contributors(
                 &file_graph,
                 proj,
                 config.main_sequence_band,
                 config.sdp_tolerance,
                 &file_clusters,
                 &rule_violations,
+                git.as_ref().map(|history| &history.contributors),
             )
         })
         .collect();
@@ -186,7 +180,7 @@ fn analyze_file_graph_with_git(
         default_view,
         views,
         file_graph,
-        git,
+        git: git.map(|history| history.summary),
         misplaced_files,
         rule_violations,
         baseline_diff: None,

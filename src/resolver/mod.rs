@@ -9,7 +9,7 @@ mod index_builder;
 mod nuxt;
 mod web_defaults;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 pub(crate) use self::dispatch::BuiltinResolvers;
@@ -38,6 +38,7 @@ pub fn resolve_file_graph(
     resolve_file_graph_with(
         root,
         parsed_files,
+        HashMap::new(),
         include_mod_decls,
         include_tests,
         |file| resolvers.for_language(file.language),
@@ -47,6 +48,7 @@ pub fn resolve_file_graph(
 pub(crate) fn resolve_file_graph_with<'r>(
     root: &Path,
     parsed_files: &[ParsedFile],
+    rust_symbols: HashMap<String, rust::RustResolutionSymbols>,
     include_mod_decls: bool,
     include_tests: bool,
     resolver_for: impl Fn(&ParsedFile) -> &'r dyn ImportResolver,
@@ -66,7 +68,12 @@ pub(crate) fn resolve_file_graph_with<'r>(
             .collect()
     };
 
-    let index = ProjectIndex::build_for_files(root, active_files.iter().copied(), &resolver_for);
+    let index = ProjectIndex::build_for_files(
+        root,
+        active_files.iter().copied(),
+        rust_symbols,
+        &resolver_for,
+    );
     let mut files = Vec::with_capacity(active_files.len());
     let mut edges = Vec::new();
 

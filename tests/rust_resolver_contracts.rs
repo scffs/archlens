@@ -1,8 +1,8 @@
 use std::{fs, path::Path};
 
-use archlens::parser::parse_source;
-use archlens::resolver::ProjectIndex;
+use archlens::parser::{parse_file, parse_source};
 use archlens::resolver::rust::resolve_rust_import_with_tail;
+use archlens::resolver::{ProjectIndex, resolve_file_graph};
 use archlens::{AnalysisConfig, ImportKind, Language, analyze};
 
 fn write_fixture(root: &Path, files: &[(&str, &str)]) {
@@ -119,6 +119,44 @@ fn keeps_a_production_module_with_the_same_name_as_a_nested_test_module() {
             && edge.to == "standalone/src/definitions.rs"
             && edge.symbols == ["Invoice"]
     }));
+}
+
+#[test]
+fn rust_module_lookup_preserves_long_tails_and_deep_module_priority() {
+    let mut index = ProjectIndex::default();
+    let module = format!("{}leaf", "feature/".repeat(48));
+    let nested = format!("src/{module}/mod.rs");
+    let direct = format!("src/{module}.rs");
+    index
+        .known_files
+        .extend(["src/lib.rs".into(), "src/feature.rs".into(), nested.clone()]);
+    let suffix = format!("{}Item", "inner::".repeat(4096));
+    let path = format!("crate::{}::{suffix}::*", module.replace('/', "::"));
+    let expected: Vec<_> = suffix.split("::").map(str::to_owned).collect();
+    assert_eq!(
+        resolve_rust_import_with_tail(&index, "src/lib.rs", &path),
+        Some((nested, expected.clone(), true))
+    );
+    index.known_files.insert(direct.clone());
+    assert_eq!(
+        resolve_rust_import_with_tail(&index, "src/lib.rs", &path),
+        Some((direct, expected, true))
+    );
+}
+
+#[test]
+fn rust_module_lookup_keeps_normalization_for_custom_specifiers() {
+    let mut index = ProjectIndex::default();
+    index.known_files.insert("src/model.rs".into());
+    let path = format!("self::{}model::Record", "nested::..::".repeat(21));
+    assert_eq!(
+        resolve_rust_import_with_tail(&index, "src/lib.rs", &path),
+        Some((
+            "src/model.rs".to_string(),
+            vec!["Record".to_string()],
+            false
+        ))
+    );
 }
 
 #[test]
@@ -287,6 +325,29 @@ fn resolves_rust_type_aliases_consts_statics_macros_and_aliased_reexports() {
     let mut config = AnalysisConfig::new(root);
     config.git.enabled = false;
     let graph = analyze(&config).expect("analyze Rust crate").file_graph;
+
+    // Callers that supply parsed files directly must resolve the same aliases
+    // and extra declarations as an end-to-end scan.
+    let parsed: Vec<_> = graph
+        .files
+        .iter()
+        .map(|file| {
+            parse_file(
+                &root.join(&file.path),
+                &file.path,
+                file.language,
+                config.include_tests,
+            )
+            .expect("parse Rust source")
+        })
+        .collect();
+    let standalone = resolve_file_graph(
+        root,
+        &parsed,
+        config.include_mod_decls,
+        config.include_tests,
+    );
+    assert_eq!(standalone.edges, graph.edges);
 
     let consumer_node = graph
         .files

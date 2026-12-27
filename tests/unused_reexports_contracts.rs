@@ -152,6 +152,81 @@ pub fn run() {
 }
 
 #[test]
+fn rust_uses_through_public_module_aliases_follow_only_live_exports() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        r"
+        pub mod source { pub use std::io::{Error, ErrorKind}; }
+        pub mod live {
+            pub use short::Error;
+            pub use crate::source as short;
+        }
+        pub mod dead {
+            pub use short::ErrorKind;
+            pub use crate::source as short;
+        }
+        pub fn consume(_: live::Error) {}
+        ",
+    );
+
+    let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).expect("scan succeeds");
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| {
+            (
+                item.module_path[0].as_str(),
+                item.symbol.as_str(),
+                item.specifier.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        unused,
+        [
+            ("source", "ErrorKind", "std::io::ErrorKind"),
+            ("dead", "ErrorKind", "short::ErrorKind"),
+            ("dead", "short", "crate::source"),
+        ]
+    );
+}
+
+#[test]
+fn rust_module_aliases_resolve_chained_and_wildcard_imports_in_their_own_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        r"
+        pub mod source {
+            pub mod first { pub use std::io::{Error, ErrorKind}; }
+            pub mod second { pub use std::fmt::{Error, Write}; }
+        }
+        mod one {
+            use short::Error;
+            use outer::first as short;
+            use crate::source as outer;
+            pub fn read(_: Error) {}
+        }
+        pub mod two {
+            pub use short::*;
+            use crate::source::second as short;
+        }
+        ",
+    );
+
+    let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).expect("scan succeeds");
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| item.symbol.as_str())
+        .collect();
+    assert_eq!(unused, ["ErrorKind"]);
+}
+
+#[test]
 fn rust_tracks_paths_inside_macros_and_multifile_integration_test_roots() {
     let dir = tempfile::tempdir().expect("tempdir");
     write(
@@ -1373,4 +1448,86 @@ fn rust_external_test_modules_are_callers_only_including_their_children() {
     assert_eq!(report.reexports_checked, 2);
     assert_eq!(report.unused.len(), 1);
     assert_eq!(report.unused[0].symbol, "Result");
+}
+
+#[test]
+fn rust_matches_qualified_reexports_in_later_files_without_mixing_siblings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        "mod caller; mod facade; mod source;\n",
+    );
+    write(
+        dir.path(),
+        "src/caller.rs",
+        r"
+        use crate::facade::visible as selected;
+        fn read() {
+            selected::Item::new();
+            crate::facade::Alias::new();
+        }
+        ",
+    );
+    write(
+        dir.path(),
+        "src/facade.rs",
+        r"
+        pub mod hidden { pub use crate::source::Item; }
+        pub mod visible { pub use crate::source::Item; }
+        pub use crate::source::first::Value as Alias;
+        pub use crate::source::second::Value as Other;
+        ",
+    );
+    write(
+        dir.path(),
+        "src/source.rs",
+        r"
+        pub struct Item;
+        impl Item { pub fn new() -> Self { Self } }
+        pub mod first { pub use super::Item as Value; }
+        pub mod second { pub use super::Item as Value; }
+        ",
+    );
+
+    let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).expect("scan succeeds");
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| (item.module_path.join("::"), item.symbol.as_str()))
+        .collect();
+    assert_eq!(
+        unused,
+        [
+            ("hidden".into(), "Item"),
+            (String::new(), "Other"),
+            ("second".into(), "Value"),
+        ]
+    );
+}
+
+#[test]
+fn rust_counts_qualified_uses_through_an_alias_of_the_current_module() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        r"
+        pub struct Item;
+        pub struct Other;
+        pub mod facade {
+            pub use crate::{Item, Other};
+            use crate::facade as home;
+            pub fn make() -> home::Item { home::Item }
+        }
+        ",
+    );
+
+    let report = find_unused_reexports(&AnalysisConfig::new(dir.path())).expect("scan succeeds");
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| item.symbol.as_str())
+        .collect();
+    assert_eq!(unused, ["Other"]);
 }

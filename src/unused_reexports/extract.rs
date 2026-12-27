@@ -94,7 +94,69 @@ fn extract_rust(rel_path: &str, source: &str) -> Result<FileExtraction> {
         true,
         |item| walk_rust_items(item, rel_path, source, &mut out),
     );
+    resolve_use_aliases(&mut out.rust_refs);
     Ok(out)
+}
+
+/// Resolve imports after collecting the entire module. Keep the original
+/// spelling in the public report.
+fn resolve_use_aliases(references: &mut Vec<RustRef>) {
+    let mut bindings = HashMap::<(&[String], &str), Option<usize>>::new();
+    for (index, reference) in references.iter().enumerate() {
+        if let Some(name) = reference.local_binding.as_deref() {
+            // Different block-local imports can use the same name.
+            bindings
+                .entry((&reference.in_mod_path, name))
+                .and_modify(|previous| *previous = None)
+                .or_insert(Some(index));
+        }
+    }
+
+    let mut dependents = HashMap::<usize, Vec<usize>>::new();
+    let mut ready = Vec::new();
+    for (index, reference) in references.iter().enumerate() {
+        if reference.local_binding.is_none() && !reference.specifier.ends_with("::*") {
+            continue;
+        }
+        let first = reference.specifier.split("::").next().unwrap_or_default();
+        let key = (reference.in_mod_path.as_slice(), first);
+        if let Some(&Some(parent)) = bindings.get(&key) {
+            dependents.entry(parent).or_default().push(index);
+        } else {
+            ready.push(index);
+        }
+    }
+
+    // Every import has at most one prefix. Visit each once, in dependency
+    // order. Cycles have no resolved root and retain their original paths.
+    while let Some(parent) = ready.pop() {
+        if let Some(children) = dependents.remove(&parent) {
+            for child in children {
+                qualify_use(references, parent, child);
+                ready.push(child);
+            }
+        }
+    }
+}
+
+fn qualify_use(references: &mut Vec<RustRef>, parent: usize, child: usize) {
+    let binding = &references[parent];
+    let import = &references[child];
+    let path = match import.specifier.split_once("::") {
+        Some((_, tail)) => format!("{}::{tail}", binding.specifier),
+        None => binding.specifier.clone(),
+    };
+    if let Some(name) = &binding.reexport_symbol {
+        // The alias is itself a re-export. Only a live forwarding chain
+        // should count it as used.
+        references.push(RustRef {
+            specifier: format!("self::{name}"),
+            local_binding: None,
+            reexport_symbol: import.reexport_symbol.clone(),
+            in_mod_path: import.in_mod_path.clone(),
+        });
+    }
+    references[child].specifier = path;
 }
 
 fn walk_rust_items(
@@ -265,13 +327,6 @@ fn is_rust_path_token(node: Node<'_>) -> bool {
     )
 }
 
-struct ExpandedRustUse {
-    specifier: String,
-    exported_name: Option<String>,
-    line: usize,
-    is_wildcard: bool,
-}
-
 fn collect_rust_use(
     node: Node<'_>,
     rel_path: &str,
@@ -292,122 +347,35 @@ fn collect_rust_use(
     let Some(arg) = node.child_by_field_name("argument") else {
         return;
     };
-    let mut expanded = Vec::new();
-    expand_rust_use_tree(arg, source, &[], &mut expanded);
-
-    for item in expanded {
-        if item.specifier.is_empty() {
-            continue;
-        }
+    crate::rust_use::for_each_use(arg, source, |segments, alias, line| {
+        let specifier = segments.join("::");
+        let binding = alias
+            .or_else(|| segments.last().map(String::as_str))
+            .filter(|name| *name != "*");
         let reexport_symbol = if is_pub
             && !in_cfg_test
-            && !item.is_wildcard
-            && let Some(symbol) = &item.exported_name
-            && !matches!(symbol.as_str(), "_" | "self" | "super" | "crate" | "*")
+            && let Some(symbol) = binding
+            && !matches!(symbol, "_" | "self" | "super" | "crate")
         {
             out.reexports.push(ReExportItem {
                 file: rel_path.to_string(),
-                line: item.line,
-                symbol: symbol.clone(),
-                specifier: item.specifier.clone(),
+                line,
+                symbol: symbol.to_owned(),
+                specifier: specifier.clone(),
                 module_path: mod_stack.to_vec(),
             });
-            Some(symbol.clone())
+            Some(symbol.to_owned())
         } else {
             None
         };
 
         out.rust_refs.push(RustRef {
-            specifier: item.specifier,
-            local_binding: item.exported_name,
+            specifier,
+            local_binding: binding.map(str::to_owned),
             reexport_symbol,
             in_mod_path: mod_stack.to_vec(),
         });
-    }
-}
-
-fn expand_rust_use_tree(
-    node: Node<'_>,
-    source: &str,
-    prefix: &[String],
-    out: &mut Vec<ExpandedRustUse>,
-) {
-    let line = node.start_position().row + 1;
-    match node.kind() {
-        "identifier" | "crate" | "super" | "self" => {
-            let seg = node_text(node, source).trim().to_string();
-            let mut path = prefix.to_vec();
-            let exported_name = if seg == "self" && !path.is_empty() {
-                path.last().cloned()
-            } else {
-                path.push(seg.clone());
-                Some(seg)
-            };
-            out.push(ExpandedRustUse {
-                specifier: path.join("::"),
-                exported_name,
-                line,
-                is_wildcard: false,
-            });
-        }
-        "scoped_identifier" => {
-            let mut path = prefix.to_vec();
-            collect_path_segments(node, source, &mut path);
-            let exported_name = path.last().cloned();
-            out.push(ExpandedRustUse {
-                specifier: path.join("::"),
-                exported_name,
-                line,
-                is_wildcard: false,
-            });
-        }
-        "use_as_clause" => {
-            let alias = node
-                .child_by_field_name("alias")
-                .map(|n| node_text(n, source).trim().to_string())
-                .filter(|s| !s.is_empty());
-            if let Some(path_node) = node.child_by_field_name("path") {
-                let before = out.len();
-                expand_rust_use_tree(path_node, source, prefix, out);
-                for item in &mut out[before..] {
-                    item.exported_name.clone_from(&alias);
-                    item.line = line;
-                }
-            }
-        }
-        "use_wildcard" => {
-            let mut path = prefix.to_vec();
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                collect_path_segments(child, source, &mut path);
-            }
-            if !path.is_empty() {
-                path.push("*".to_string());
-                out.push(ExpandedRustUse {
-                    specifier: path.join("::"),
-                    exported_name: None,
-                    line,
-                    is_wildcard: true,
-                });
-            }
-        }
-        "scoped_use_list" => {
-            let mut new_prefix = prefix.to_vec();
-            if let Some(path_node) = node.child_by_field_name("path") {
-                collect_path_segments(path_node, source, &mut new_prefix);
-            }
-            if let Some(list_node) = node.child_by_field_name("list") {
-                expand_rust_use_tree(list_node, source, &new_prefix, out);
-            }
-        }
-        "use_list" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                expand_rust_use_tree(child, source, prefix, out);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 fn record_local_ident(out: &mut FileExtraction, mod_stack: &[String], ident: &str) {

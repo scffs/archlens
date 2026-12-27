@@ -62,3 +62,62 @@ impl Runner {
         ]
     );
 }
+
+#[test]
+fn deeply_grouped_rust_uses_keep_siblings_aliases_and_line_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub mod api; pub mod model; pub mod client;",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("model.rs"),
+        "pub struct Original; pub struct Spare; pub struct Other;",
+    )
+    .unwrap();
+    let open = "{".repeat(8192);
+    let close = "}".repeat(8192);
+    let facade = format!(
+        "pub use crate::{{model::{{{open}\nOriginal as First,\nSpare as Second{close}}},\nmodel::Other}};"
+    );
+    std::fs::write(src.join("api.rs"), &facade).unwrap();
+    std::fs::write(src.join("client.rs"), "use crate::api::First;").unwrap();
+
+    let mut config = archlens::AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = archlens::analyze(&config).unwrap().file_graph;
+    assert!(graph.edges.iter().any(|edge| {
+        edge.from == "src/client.rs" && edge.to == "src/model.rs" && edge.symbols == ["First"]
+    }));
+
+    let report = archlens::find_unused_reexports(&config).unwrap();
+    let unused: Vec<_> = report
+        .unused
+        .iter()
+        .map(|item| (item.line, item.symbol.as_str(), item.specifier.as_str()))
+        .collect();
+    assert_eq!(report.reexports_checked, 3);
+    assert_eq!(
+        unused,
+        [
+            (3, "Second", "crate::model::Spare"),
+            (4, "Other", "crate::model::Other"),
+        ]
+    );
+}
+
+#[test]
+fn long_qualified_rust_paths_preserve_the_whole_path_and_the_next_import() {
+    let path = format!("crate::{}Name", "part::".repeat(16384));
+    let source = format!("use {path} as Exported;\nuse self as local;\nuse crate::model::Other;");
+    let parsed = parse_source("src/lib.rs", &source, Language::Rust, false).unwrap();
+    let imports: Vec<_> = parsed
+        .raw_imports
+        .iter()
+        .map(|item| item.specifier.as_str())
+        .collect();
+    assert_eq!(imports, [path.as_str(), "self", "crate::model::Other"]);
+}

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 pub use crate::language::Language;
@@ -163,6 +165,9 @@ pub struct GitAnalysis {
     pub active_files: usize,
     pub temporal_couplings: Vec<TemporalCoupling>,
 }
+
+/// Full touch counts for multi-author files, keyed by file index during view construction.
+pub(crate) type FileContributors = HashMap<usize, HashMap<String, usize>>;
 
 /// Git behavioral metrics collected per file when analyzing a Git repository.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

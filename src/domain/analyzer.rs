@@ -7,7 +7,7 @@ use crate::domain::metrics::{
     ArchitectureView, ArchitectureZone, CycleGroup, DetailedFileEdge, NodeMetrics, RuleViolation,
     SdpViolation, ViewEdge, ViewSummary, round3, round4,
 };
-use crate::domain::model::{FileGraph, Language, SymbolCounts};
+use crate::domain::model::{FileContributors, FileGraph, Language, SymbolCounts};
 use crate::domain::projection::ViewProjection;
 
 const MAX_SAMPLE_FILE_EDGES: usize = 12;
@@ -24,6 +24,26 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
     sdp_tolerance: f64,
     file_clusters: &HashMap<String, usize, S>,
     rule_violations: &[RuleViolation],
+) -> ArchitectureView {
+    analyze_view_with_contributors(
+        graph,
+        projection,
+        main_sequence_band,
+        sdp_tolerance,
+        file_clusters,
+        rule_violations,
+        None,
+    )
+}
+
+pub(crate) fn analyze_view_with_contributors<S: std::hash::BuildHasher>(
+    graph: &FileGraph,
+    projection: &ViewProjection,
+    main_sequence_band: f64,
+    sdp_tolerance: f64,
+    file_clusters: &HashMap<String, usize, S>,
+    rule_violations: &[RuleViolation],
+    contributors: Option<&FileContributors>,
 ) -> ArchitectureView {
     let mut group_files: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, file) in graph.files.iter().enumerate() {
@@ -109,6 +129,7 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
         let mut commits = 0usize;
         let mut churn = 0usize;
         let mut max_hotspot = 0.0_f64;
+        let is_group = matches!(file_indices.as_slice(), [_, _, ..]);
         let mut author_weight: HashMap<&str, f64> = HashMap::new();
         let mut cluster_votes: HashMap<usize, usize> = HashMap::new();
 
@@ -126,9 +147,15 @@ pub fn analyze_view<S: std::hash::BuildHasher>(
                 if g.hotspot_score > max_hotspot {
                     max_hotspot = g.hotspot_score;
                 }
-                if !g.top_author.is_empty() {
-                    let weighted = ((g.commits as f64) * g.top_author_share).max(1.0);
-                    *author_weight.entry(g.top_author.as_str()).or_insert(0.0) += weighted;
+                if is_group {
+                    if let Some(counts) = contributors.and_then(|files| files.get(&fi)) {
+                        for (author, &count) in counts {
+                            *author_weight.entry(author).or_default() += count as f64;
+                        }
+                    } else if !g.top_author.is_empty() {
+                        let weighted = ((g.commits as f64) * g.top_author_share).max(1.0);
+                        *author_weight.entry(&g.top_author).or_default() += weighted;
+                    }
                 }
             }
             if let Some(&cid) = file_clusters.get(&f.path) {

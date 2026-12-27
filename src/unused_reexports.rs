@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AnalysisConfig;
 use crate::domain::model::{ImportKind, RawImport};
-use crate::error::{ArchLensError, Result};
+use crate::error::Result;
 use crate::language::Language;
 use crate::paths::build_glob_set;
 use crate::resolver::{BuiltinResolvers, ImportResolver, ProjectIndex, ResolveOutcome, rust};
@@ -54,8 +54,20 @@ impl ReExportItem {
 type ModuleTarget = (String, Vec<String>);
 type LocalModuleBindings = HashMap<(Vec<String>, String), Vec<ModuleTarget>>;
 
+/// Keep the resolved path once. Constructing a separate module path for
+/// every possible symbol on it would copy a quadratic number of segments.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ResolvedRustPath {
+    file: String,
+    segments: Vec<String>,
+    first_symbol: usize,
+    // Most paths are ordinary references and need no forwarding key.
+    forwarded_by: Option<Box<SymbolKey>>,
+}
+
 #[derive(Debug, Default)]
 struct UsageGraph {
+    rust_paths: HashSet<ResolvedRustPath>,
     used_symbols: HashSet<SymbolKey>,
     wildcard_used: HashSet<ModuleKey>,
     reexport_edges: HashMap<SymbolKey, Vec<ReexportTarget>>,
@@ -143,39 +155,37 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
     let mut reexports = Vec::new();
     let mut reexports_by_module: HashMap<ModuleKey, Vec<SymbolKey>> = HashMap::new();
 
-    for file in &scanned {
-        let source =
-            std::fs::read_to_string(&file.abs_path).map_err(|source| ArchLensError::Io {
-                path: file.abs_path.clone(),
-                source,
-            })?;
-        let caller = &file.rel_path;
-        let extraction = extract_file(caller, &source, file.language)?;
-        match file.language {
-            Language::Rust => {
-                for name in &extraction.test_modules {
-                    test_files.extend(rust::collect_cfg_test_mod_files(
-                        &index.known_files,
-                        caller,
-                        name,
-                    ));
+    scanner::process_sources(
+        &scanned,
+        |file, source| extract_file(&file.rel_path, source, file.language),
+        |file, extraction| {
+            let caller = &file.rel_path;
+            match file.language {
+                Language::Rust => {
+                    for name in &extraction.test_modules {
+                        test_files.extend(rust::collect_cfg_test_mod_files(
+                            &index.known_files,
+                            caller,
+                            name,
+                        ));
+                    }
+                    collect_rust_usages(&index, caller, &extraction, &mut graph);
                 }
-                collect_rust_usages(&index, caller, &extraction, &mut graph);
+                Language::TypeScript | Language::JavaScript | Language::Vue => {
+                    let resolver = resolvers.for_language(file.language);
+                    collect_js_ts_usages(&index, resolver, caller, &extraction, &mut graph);
+                }
+                Language::Python | Language::Go => return,
             }
-            Language::TypeScript | Language::JavaScript | Language::Vue => {
-                let resolver = resolvers.for_language(file.language);
-                collect_js_ts_usages(&index, resolver, caller, &extraction, &mut graph);
-            }
-            Language::Python | Language::Go => continue,
-        }
 
-        for item in &extraction.reexports {
-            if has_local_identifier_use(item, &extraction) {
-                graph.used_symbols.insert(item.key());
+            for item in &extraction.reexports {
+                if has_local_identifier_use(item, &extraction) {
+                    graph.used_symbols.insert(item.key());
+                }
             }
-        }
-        reexports.extend(extraction.reexports);
-    }
+            reexports.extend(extraction.reexports);
+        },
+    )?;
 
     // A test module can be declared in a file scanned after the module itself.
     let mut candidates = Vec::new();
@@ -199,6 +209,7 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
         }
     }
 
+    match_rust_paths(&mut graph, &reexports_by_module);
     propagate_usages(&mut graph, &reexports_by_module);
 
     let reexports_checked = candidates.len();
@@ -228,6 +239,38 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
         reexports_checked,
         unused,
     })
+}
+
+fn match_rust_paths(graph: &mut UsageGraph, reexports: &HashMap<ModuleKey, Vec<SymbolKey>>) {
+    // All declarations are known now, including ones scanned after their callers.
+    let mut by_name: HashMap<(&str, &str), Vec<&SymbolKey>> = HashMap::new();
+    for key in reexports.values().flatten() {
+        by_name
+            .entry((&key.file, &key.symbol))
+            .or_default()
+            .push(key);
+    }
+    for path in std::mem::take(&mut graph.rust_paths) {
+        for (depth, name) in path.segments.iter().enumerate().skip(path.first_symbol) {
+            let Some(keys) = by_name.get(&(path.file.as_str(), name.as_str())) else {
+                continue;
+            };
+            let Some(target) = keys
+                .iter()
+                .copied()
+                .find(|key| key.mod_path == path.segments[..depth])
+            else {
+                continue;
+            };
+            if let Some(from) = path.forwarded_by.as_deref() {
+                if target != from {
+                    graph.add_edge(from.clone(), ReexportTarget::Symbol(target.clone()));
+                }
+            } else {
+                graph.used_symbols.insert(target.clone());
+            }
+        }
+    }
 }
 
 fn propagate_usages(
@@ -315,31 +358,18 @@ fn collect_rust_usages(
                 .push((target_file.clone(), tail_owned.clone()));
         }
 
-        if let Some(reexport_sym) = &r.reexport_symbol {
-            let from = SymbolKey {
-                file: caller_path.to_string(),
-                mod_path: r.in_mod_path.clone(),
-                symbol: reexport_sym.clone(),
-            };
-            for i in 0..tail_owned.len() {
-                let target = SymbolKey {
-                    file: target_file.clone(),
-                    mod_path: tail_owned[..i].to_vec(),
-                    symbol: tail_owned[i].clone(),
-                };
-                if target != from {
-                    graph.add_edge(from.clone(), ReexportTarget::Symbol(target));
-                }
-            }
-        } else {
-            for i in 0..tail_owned.len() {
-                graph.mark_symbol(
-                    target_file.clone(),
-                    tail_owned[..i].to_vec(),
-                    tail_owned[i].clone(),
-                );
-            }
-        }
+        graph.rust_paths.insert(ResolvedRustPath {
+            file: target_file,
+            segments: tail_owned,
+            first_symbol: 0,
+            forwarded_by: r.reexport_symbol.as_ref().map(|name| {
+                Box::new(SymbolKey {
+                    file: caller_path.to_string(),
+                    mod_path: r.in_mod_path.clone(),
+                    symbol: name.clone(),
+                })
+            }),
+        });
     }
 
     // Resolve `binding::Symbol` or `binding::submod::Symbol` for imported modules/namespaces,
@@ -354,14 +384,16 @@ fn collect_rust_usages(
             continue;
         };
         for (target_file, base_mod) in targets {
-            for i in 1..scoped.segments.len() {
-                let mut mod_prefix = base_mod.clone();
-                mod_prefix.extend_from_slice(&scoped.segments[1..i]);
-                if target_file == caller_path && mod_prefix == scoped.in_mod_path {
-                    continue;
-                }
-                graph.mark_symbol(target_file.clone(), mod_prefix, scoped.segments[i].clone());
-            }
+            // A qualified use through a module alias counts even if the alias
+            // refers back to the enclosing module.
+            let mut segments = base_mod.clone();
+            segments.extend_from_slice(&scoped.segments[1..]);
+            graph.rust_paths.insert(ResolvedRustPath {
+                file: target_file.clone(),
+                segments,
+                first_symbol: base_mod.len(),
+                forwarded_by: None,
+            });
         }
     }
 }

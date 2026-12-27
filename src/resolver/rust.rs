@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
 
 use crate::domain::model::{ImportKind, RawImport};
 use crate::paths::{join_posix, parent_dir, path_is_under};
@@ -24,15 +24,19 @@ pub(crate) struct RustResolutionSymbols {
 /// (concrete `type` aliases, `const`, `static`, `macro_rules!`) and aliased `pub use ... as Alias`
 /// entries without altering `ParsedFile::declarations` or `ParsedFile::raw_imports`.
 pub(crate) fn extract_rust_resolution_symbols(source: &str) -> RustResolutionSymbols {
-    let mut out = RustResolutionSymbols::default();
     let mut parser = Parser::new();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .is_err()
     {
-        return out;
+        return RustResolutionSymbols::default();
     }
-    if let Some(tree) = parser.parse(source, None) {
+    symbols_from_tree(parser.parse(source, None).as_ref(), source)
+}
+
+pub(crate) fn symbols_from_tree(tree: Option<&Tree>, source: &str) -> RustResolutionSymbols {
+    let mut out = RustResolutionSymbols::default();
+    if let Some(tree) = tree {
         walk_resolution_symbols(tree.root_node(), source, &mut out);
     }
     out
@@ -65,97 +69,21 @@ fn walk_resolution_symbols(container: Node<'_>, source: &str, out: &mut RustReso
                     .any(|c| c.kind() == "visibility_modifier");
                 if is_pub && let Some(arg) = child.child_by_field_name("argument") {
                     let line = child.start_position().row + 1;
-                    let mut expanded = Vec::new();
-                    expand_use_tree_with_aliases(arg, source, &[], &mut expanded);
-                    for (specifier, alias) in expanded {
-                        if !specifier.is_empty()
-                            && let Some(alias) = alias
-                        {
+                    crate::rust_use::for_each_use(arg, source, |segments, alias, _| {
+                        if let Some(alias) = alias {
                             out.aliased_reexports.push(AliasedReExport {
-                                specifier,
-                                alias,
+                                specifier: segments.join("::"),
+                                alias: alias.to_owned(),
                                 line,
                             });
                         }
-                    }
+                    });
                 }
             }
             _ => {}
         }
     };
     crate::inline_modules::for_each_item(container, source, false, visit);
-}
-
-fn expand_use_tree_with_aliases(
-    node: Node<'_>,
-    source: &str,
-    prefix: &[String],
-    out: &mut Vec<(String, Option<String>)>,
-) {
-    match node.kind() {
-        "identifier" | "crate" | "super" | "self" => {
-            let seg = node_text(node, source).trim().to_string();
-            let mut path = prefix.to_vec();
-            if seg != "self" {
-                path.push(seg);
-            }
-            out.push((path.join("::"), None));
-        }
-        "scoped_identifier" => {
-            let mut path = prefix.to_vec();
-            collect_path_segments(node, source, &mut path);
-            out.push((path.join("::"), None));
-        }
-        "use_as_clause" => {
-            let alias = node
-                .child_by_field_name("alias")
-                .map(|n| node_text(n, source).trim().to_string())
-                .filter(|s| !s.is_empty());
-            if let Some(path_node) = node.child_by_field_name("path") {
-                let before = out.len();
-                expand_use_tree_with_aliases(path_node, source, prefix, out);
-                for (_, item_alias) in &mut out[before..] {
-                    item_alias.clone_from(&alias);
-                }
-            }
-        }
-        "scoped_use_list" => {
-            let mut new_prefix = prefix.to_vec();
-            if let Some(path_node) = node.child_by_field_name("path") {
-                collect_path_segments(path_node, source, &mut new_prefix);
-            }
-            if let Some(list_node) = node.child_by_field_name("list") {
-                expand_use_tree_with_aliases(list_node, source, &new_prefix, out);
-            }
-        }
-        "use_list" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                expand_use_tree_with_aliases(child, source, prefix, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_path_segments(node: Node<'_>, source: &str, out: &mut Vec<String>) {
-    match node.kind() {
-        "identifier" | "crate" | "super" | "self" | "type_identifier" => {
-            let seg = node_text(node, source).trim();
-            if !seg.is_empty() {
-                out.push(seg.to_string());
-            }
-        }
-        "scoped_identifier" | "scoped_type_identifier" => {
-            if let Some(path_node) = node.child_by_field_name("path") {
-                collect_path_segments(path_node, source, out);
-            }
-            if let Some(name_node) = node.child_by_field_name("name") {
-                collect_path_segments(name_node, source, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Parse a `Cargo.toml` manifest if it defines a `[package]`.
@@ -570,7 +498,21 @@ fn resolve_module_segments_with_tail<'a>(
     base_dir: &str,
     segments: &'a [&'a str],
 ) -> Option<(String, &'a [&'a str])> {
-    for len in (1..=segments.len()).rev() {
+    // Probing every prefix copies a quadratic number of bytes. Budget
+    // direct probes by index size so short paths never scan a wide workspace.
+    let mut prefix_limit = index.known_files.len().isqrt().max(32);
+    if segments.len() >= prefix_limit {
+        // A real module can exceed the direct budget, but every identifier
+        // contributes at least one byte to its filename. Custom paths with
+        // relative components must be normalized by join_posix first.
+        prefix_limit = if segments.iter().any(|name| name.contains(['.', '/'])) {
+            segments.len()
+        } else {
+            index.known_files.iter().map(String::len).max()?
+        };
+    }
+    let depth = segments.len().min(prefix_limit);
+    for len in (1..=depth).rev() {
         let sub = segments[..len].join("/");
         let file_candidate = join_posix(base_dir, &format!("{sub}.rs"));
         if index.known_files.contains(&file_candidate) {
