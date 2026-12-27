@@ -18,6 +18,7 @@ pub mod unused_reexports;
 
 mod language;
 mod paths;
+mod rust_use;
 
 use std::collections::BTreeMap;
 

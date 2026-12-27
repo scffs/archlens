@@ -85,19 +85,15 @@ fn walk_resolution_symbols(container: Node<'_>, source: &str, out: &mut RustReso
                     .any(|c| c.kind() == "visibility_modifier");
                 if is_pub && let Some(arg) = child.child_by_field_name("argument") {
                     let line = child.start_position().row + 1;
-                    let mut expanded = Vec::new();
-                    expand_use_tree_with_aliases(arg, source, &[], &mut expanded);
-                    for (specifier, alias) in expanded {
-                        if !specifier.is_empty()
-                            && let Some(alias) = alias
-                        {
+                    crate::rust_use::for_each_use(arg, source, |segments, alias, _| {
+                        if let Some(alias) = alias {
                             out.aliased_reexports.push(AliasedReExport {
-                                specifier,
-                                alias,
+                                specifier: segments.join("::"),
+                                alias: alias.to_owned(),
                                 line,
                             });
                         }
-                    }
+                    });
                 }
             }
             "mod_item" => {
@@ -112,78 +108,6 @@ fn walk_resolution_symbols(container: Node<'_>, source: &str, out: &mut RustReso
             }
             _ => {}
         }
-    }
-}
-
-fn expand_use_tree_with_aliases(
-    node: Node<'_>,
-    source: &str,
-    prefix: &[String],
-    out: &mut Vec<(String, Option<String>)>,
-) {
-    match node.kind() {
-        "identifier" | "crate" | "super" | "self" => {
-            let seg = node_text(node, source).trim().to_string();
-            let mut path = prefix.to_vec();
-            if seg != "self" {
-                path.push(seg);
-            }
-            out.push((path.join("::"), None));
-        }
-        "scoped_identifier" => {
-            let mut path = prefix.to_vec();
-            collect_path_segments(node, source, &mut path);
-            out.push((path.join("::"), None));
-        }
-        "use_as_clause" => {
-            let alias = node
-                .child_by_field_name("alias")
-                .map(|n| node_text(n, source).trim().to_string())
-                .filter(|s| !s.is_empty());
-            if let Some(path_node) = node.child_by_field_name("path") {
-                let before = out.len();
-                expand_use_tree_with_aliases(path_node, source, prefix, out);
-                for (_, item_alias) in &mut out[before..] {
-                    item_alias.clone_from(&alias);
-                }
-            }
-        }
-        "scoped_use_list" => {
-            let mut new_prefix = prefix.to_vec();
-            if let Some(path_node) = node.child_by_field_name("path") {
-                collect_path_segments(path_node, source, &mut new_prefix);
-            }
-            if let Some(list_node) = node.child_by_field_name("list") {
-                expand_use_tree_with_aliases(list_node, source, &new_prefix, out);
-            }
-        }
-        "use_list" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                expand_use_tree_with_aliases(child, source, prefix, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_path_segments(node: Node<'_>, source: &str, out: &mut Vec<String>) {
-    match node.kind() {
-        "identifier" | "crate" | "super" | "self" | "type_identifier" => {
-            let seg = node_text(node, source).trim();
-            if !seg.is_empty() {
-                out.push(seg.to_string());
-            }
-        }
-        "scoped_identifier" | "scoped_type_identifier" => {
-            if let Some(path_node) = node.child_by_field_name("path") {
-                collect_path_segments(path_node, source, out);
-            }
-            if let Some(name_node) = node.child_by_field_name("name") {
-                collect_path_segments(name_node, source, out);
-            }
-        }
-        _ => {}
     }
 }
 
