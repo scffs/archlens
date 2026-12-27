@@ -56,19 +56,7 @@ pub fn analyze_with_plugins(
         .unwrap_or_else(|_| config.root.clone());
 
     let scanned = scanner::scan_repository_with(config, |ext| plugins.language_for_extension(ext))?;
-    let mut parsed_files = Vec::with_capacity(scanned.len());
-    for file in scanned {
-        let mut parsed = parser::parse_file_with(
-            &file.abs_path,
-            &file.rel_path,
-            plugins.parser(file.language, &file.abs_path),
-            config.include_tests,
-        )?;
-        // Source identity comes from discovery. Parsers supply the file's syntax facts.
-        parsed.path = file.rel_path;
-        parsed.language = file.language;
-        parsed_files.push(parsed);
-    }
+    let parsed_files = plugins.parse_files(scanned, config.include_tests)?;
 
     let resolvers = resolver::BuiltinResolvers::new(&config.root);
     let mut file_graph = resolver::resolve_file_graph_with(

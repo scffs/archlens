@@ -94,6 +94,69 @@ pub(crate) fn scan_repository_with(
     Ok(files)
 }
 
+/// Read and parse independent sources in parallel, consuming results in scan order.
+/// Each worker can queue only one result, including when a large file stalls the caller.
+pub(crate) fn process_sources<T: Send>(
+    files: &[ScannedFile],
+    parse: impl Fn(&ScannedFile, &str) -> Result<T> + Sync,
+    mut consume: impl FnMut(&ScannedFile, T),
+) -> Result<()> {
+    // Trees can take many times the source size. Parse one file of 256 KiB or more at a time.
+    const LARGE_SOURCE_BYTES: usize = 262_144;
+    // Reserve 16 MiB of address space for nested syntax, committed only as needed.
+    const WORKER_STACK_BYTES: usize = 16_777_216;
+    let large_source = std::sync::Mutex::new(());
+    let read = |file: &ScannedFile| {
+        let source =
+            std::fs::read_to_string(&file.abs_path).map_err(|source| ArchLensError::Io {
+                path: file.abs_path.clone(),
+                source,
+            })?;
+        let _permit = matches!(source.len(), LARGE_SOURCE_BYTES..)
+            .then(|| large_source.lock().expect("large source parser panicked"));
+        parse(file, &source)
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+        .min(files.len().div_ceil(32));
+    if matches!(workers, 0 | 1) {
+        for file in files {
+            consume(file, read(file)?);
+        }
+        return Ok(());
+    }
+
+    std::thread::scope(|scope| {
+        let read = &read;
+        let mut streams = Vec::with_capacity(workers);
+        for offset in 0..workers {
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::Builder::new()
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    for file in files.iter().skip(offset).step_by(workers) {
+                        if send.send(read(file)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            // Fall back to the caller for this slice if the OS cannot create a thread.
+            streams.push(worker.ok().map(|_| receive));
+        }
+        for (file, stream) in files.iter().zip(streams.iter().cycle()) {
+            let result = match stream {
+                Some(stream) => stream
+                    .recv()
+                    .expect("source worker exited before sending a result"),
+                None => read(file),
+            };
+            consume(file, result?);
+        }
+        Ok(())
+    })
+}
+
 /// Heuristic check for dedicated test files and test directories across supported languages.
 fn is_test_path(rel_path: &str) -> bool {
     let (dir, file_name) = match rel_path.rsplit_once('/') {
