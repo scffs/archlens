@@ -948,3 +948,176 @@ fn rust_inline_super_preserves_unresolved_references() {
     );
     assert_eq!(graph.edges, [] as [archlens::FileEdge; 0]);
 }
+
+#[test]
+fn rust_inline_reexports_resolve_qualified_names_and_forwarding_aliases() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(
+        dir.path(),
+        &[
+            (
+                "src/lib.rs",
+                r"pub mod east {
+    pub mod store;
+    pub use self::store::{Record as Entry, Stamp, Record as Ticket};
+}
+pub mod west {
+    pub mod store;
+    pub use store::Record as Entry;
+}
+pub use east::Entry as Primary;
+pub use west::Entry as Secondary;
+pub mod client;",
+            ),
+            ("src/east/store.rs", "pub struct Record; pub struct Stamp;"),
+            ("src/west/store.rs", "pub struct Record;"),
+            (
+                "src/client.rs",
+                r"use crate::east::{Entry, Stamp};
+use crate::west::Entry as Other;
+use crate::Primary;
+use crate::Secondary;
+use crate::east::Ticket;
+pub fn use_all(_: Entry, _: Other, _: Stamp, _: Primary, _: Secondary, _: Ticket) {}
+",
+            ),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = analyze(&config)
+        .expect("analyze scoped public names")
+        .file_graph;
+    let edges: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from == "src/client.rs")
+        .map(|edge| (edge.to.as_str(), edge.lines.as_slice()))
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            ("src/east/store.rs", [1, 3, 5].as_slice()),
+            ("src/west/store.rs", [2, 4].as_slice()),
+        ]
+    );
+    for file in graph.files {
+        assert_eq!(file.unresolved_imports, [] as [String; 0]);
+        assert_eq!(file.external_imports, [] as [String; 0]);
+    }
+}
+
+#[test]
+fn rust_inline_reexports_do_not_leak_names_into_the_parent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(
+        dir.path(),
+        &[
+            (
+                "src/lib.rs",
+                r"pub mod model;
+pub mod client;
+pub mod inner { pub use crate::model::{Row as Entry, Stamp}; }
+pub use crate::model::Row as _;
+pub use crate::Missing;",
+            ),
+            ("src/model.rs", "pub struct Row; pub struct Stamp;"),
+            ("src/client.rs", "use crate::{Entry, Stamp, Missing, _};"),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = analyze(&config)
+        .expect("check unqualified names")
+        .file_graph;
+    let client = graph
+        .files
+        .iter()
+        .find(|f| f.path == "src/client.rs")
+        .unwrap();
+    assert_eq!(
+        client.unresolved_imports,
+        ["crate::Entry", "crate::Missing", "crate::Stamp", "crate::_"]
+    );
+    assert!(!graph.edges.iter().any(|e| e.from == "src/client.rs"));
+}
+
+#[test]
+fn rust_inline_reexports_follow_members_and_keep_wildcards_scoped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(
+        dir.path(),
+        &[
+            (
+                "src/lib.rs",
+                r"pub mod store;
+pub mod client;
+pub mod outer {
+    pub mod named { pub use crate::store::{self as storage, Record as Entry}; }
+    pub mod all { pub use crate::store::*; }
+}",
+            ),
+            (
+                "src/store.rs",
+                "pub struct Record; pub struct Stamp; impl Record { pub fn new() -> Self { Record } }",
+            ),
+            (
+                "src/client.rs",
+                r"use crate::outer::all::Stamp;
+pub fn make(_: Stamp) { let _ = crate::outer::named::Entry::new(); }
+pub fn indirect() { let _ = crate::outer::named::storage::Record::new(); }
+use crate::Stamp as Unknown;",
+            ),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = analyze(&config).expect("analyze wildcard scope").file_graph;
+    let dep = graph
+        .edges
+        .iter()
+        .find(|e| e.from == "src/client.rs")
+        .expect("store dependency");
+    assert_eq!(dep.to, "src/store.rs");
+    assert_eq!(dep.lines, [1, 2, 3]);
+    let client = graph
+        .files
+        .iter()
+        .find(|f| f.path == "src/client.rs")
+        .unwrap();
+    assert_eq!(client.unresolved_imports, ["crate::Stamp"]);
+}
+
+#[test]
+fn rust_inline_reexports_forward_a_wildcard_from_the_same_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(
+        dir.path(),
+        &[
+            (
+                "src/lib.rs",
+                "pub mod store; pub mod client; mod exports { pub use crate::store::Record as Entry; } pub use exports::*;",
+            ),
+            ("src/store.rs", "pub struct Record; pub struct Private;"),
+            ("src/client.rs", "use crate::{Entry, Private};"),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = analyze(&config)
+        .expect("analyze wildcard forwarding")
+        .file_graph;
+    let client = graph
+        .files
+        .iter()
+        .find(|f| f.path == "src/client.rs")
+        .unwrap();
+    assert_eq!(client.unresolved_imports, ["crate::Private"]);
+    let targets: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|e| e.from == "src/client.rs")
+        .map(|e| e.to.as_str())
+        .collect();
+    assert_eq!(targets, ["src/store.rs"]);
+}

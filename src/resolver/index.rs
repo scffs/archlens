@@ -102,15 +102,16 @@ pub struct ProjectIndex {
     pub python_roots: Vec<String>,
     /// Top-level symbol names declared in each file.
     pub file_decls: HashMap<String, HashSet<String>>,
-    /// File-local Rust bindings which do not imply a public re-export.
+    /// File-local Rust names and the inline modules that own exports.
     pub rust_local_bindings: HashMap<String, HashSet<String>>,
     /// Abstract symbol names (traits, interfaces, protocols) declared in each file.
     pub abstract_decls: HashMap<String, HashSet<String>>,
-    /// Direct re-export map: `(facade_file, symbol_name) -> target_file`.
+    /// Direct re-exports keyed by module and name. An inline Rust module
+    /// uses the containing file path followed by `::` and its module path.
     pub reexports: HashMap<(String, String), String>,
     /// For named Rust re-exports with an alias, map the public name to the name in the target.
     pub reexport_originals: HashMap<(String, String), String>,
-    /// Wildcard re-export map: `facade_file -> Vec<target_file>`.
+    /// Wildcard re-exports grouped by the module that exposes them.
     pub wildcard_reexports: HashMap<String, Vec<String>>,
 }
 

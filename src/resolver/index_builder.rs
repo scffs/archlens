@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use ignore::WalkBuilder;
@@ -201,35 +201,59 @@ impl ProjectIndex {
         let mut wildcards = Vec::new();
 
         for pf in parsed_files {
-            let mut remaining_aliases: Vec<&AliasedReExport> = rust_aliased_reexports
-                .get(&pf.path)
-                .map_or_else(Vec::new, |entries| entries.iter().collect());
+            // Match each import once. A use group can export the same path
+            // under several names on the same line, in source order.
+            let mut remaining_aliases = HashMap::new();
+            if let Some(entries) = rust_aliased_reexports.get(&pf.path) {
+                for entry in entries {
+                    remaining_aliases
+                        .entry((entry.line, entry.specifier.as_str()))
+                        .or_insert_with(VecDeque::new)
+                        .push_back(entry);
+                }
+            }
 
             for raw in &pf.raw_imports {
                 if raw.kind != ImportKind::ReExport {
                     continue;
                 }
+                let aliased = remaining_aliases
+                    .get_mut(&(raw.line, raw.specifier.as_str()))
+                    .and_then(VecDeque::pop_front);
                 let outcome = resolver_for(pf).resolve_reexport(self, &pf.path, raw);
                 if let Some(ResolveOutcome::Internal(target)) = outcome
-                    && target != pf.path
                     && self.known_files.contains(&target)
                 {
-                    if let Some(pos) = remaining_aliases.iter().position(|entry| {
-                        entry.line == raw.line && entry.specifier == raw.specifier
-                    }) {
-                        let aliased = remaining_aliases.remove(pos);
-                        if aliased.alias != "_" {
-                            direct.push((
-                                (pf.path.clone(), aliased.alias.clone()),
+                    let forwarded = if pf.language == Language::Rust {
+                        rust::forwarded_name(self, &pf.path, &target, &raw.specifier)
+                    } else {
+                        None
+                    };
+                    let (target, original) = match forwarded {
+                        Some((module, name)) => (module, Some(name)),
+                        None if target == pf.path => continue,
+                        None => (target, None),
+                    };
+                    if let Some(aliased) = aliased {
+                        let facade = rust::module_key(&pf.path, &aliased.scope);
+                        match aliased.alias.as_str() {
+                            "*" => wildcards.push((facade, target)),
+                            "_" => {}
+                            _ => direct.push((
+                                (facade, aliased.alias.clone()),
                                 target,
-                                raw.symbols.first().cloned(),
-                            ));
+                                original.or_else(|| raw.symbols.first().cloned()),
+                            )),
                         }
                     } else if raw.specifier.ends_with("::*") || raw.symbols.is_empty() {
                         wildcards.push((pf.path.clone(), target));
                     } else {
                         for sym in &raw.symbols {
-                            direct.push(((pf.path.clone(), sym.clone()), target.clone(), None));
+                            direct.push((
+                                (pf.path.clone(), sym.clone()),
+                                target.clone(),
+                                original.clone(),
+                            ));
                         }
                     }
                 }

@@ -11,6 +11,7 @@ use crate::resolver::index::{PackageManifest, ProjectIndex, ResolveOutcome, Rust
 pub(crate) struct AliasedReExport {
     pub(crate) specifier: String,
     pub(crate) alias: String,
+    pub(crate) scope: String,
     pub(crate) line: usize,
 }
 
@@ -87,14 +88,27 @@ fn walk_resolution_symbols(container: Node<'_>, source: &str, out: &mut RustReso
                     .any(|c| c.kind() == "visibility_modifier");
                 if is_pub && let Some(arg) = child.child_by_field_name("argument") {
                     let line = child.start_position().row + 1;
+                    let scope = item.path.join("::");
+                    if let Some(module) = item.path.first() {
+                        out.local_bindings.insert(module.clone());
+                        out.local_bindings.insert(scope.clone());
+                    }
                     crate::rust_use::for_each_use(arg, source, |segments, alias, _| {
-                        if let Some(alias) = alias {
-                            out.aliased_reexports.push(AliasedReExport {
-                                specifier: segments.join("::"),
-                                alias: alias.to_owned(),
-                                line,
-                            });
+                        if alias.is_none() && item.path.is_empty() {
+                            return;
                         }
+                        let Some(name) = alias.or_else(|| segments.last().map(String::as_str))
+                        else {
+                            return;
+                        };
+                        let mut specifier = segments.join("::");
+                        item.bind_file_path(source, &mut specifier);
+                        out.aliased_reexports.push(AliasedReExport {
+                            specifier,
+                            alias: name.to_owned(),
+                            scope: scope.clone(),
+                            line,
+                        });
                     });
                 }
             }
@@ -275,6 +289,18 @@ enum RustPathMatch<'a> {
     External(&'a str),
 }
 
+impl<'a> RustPathMatch<'a> {
+    fn file_and_tail(self) -> Option<(String, &'a [&'a str])> {
+        match self {
+            Self::Module { file, tail }
+            | Self::SelfFile { file, tail }
+            | Self::DirectFile { file, tail } => Some((file, tail)),
+            Self::CrateEntry { entry, tail } => Some((entry, tail)),
+            Self::UnresolvedLocal | Self::External(_) => None,
+        }
+    }
+}
+
 fn resolve_rust_path_core<'a>(
     index: &ProjectIndex,
     from_file: &str,
@@ -370,6 +396,16 @@ fn resolve_rust_path_core<'a>(
             {
                 return RustPathMatch::Module { file, tail };
             }
+            if index
+                .rust_local_bindings
+                .get(from_file)
+                .is_some_and(|names| names.contains(first))
+            {
+                return RustPathMatch::SelfFile {
+                    file: from_file.to_owned(),
+                    tail: segments,
+                };
+            }
             RustPathMatch::External(first)
         }
     }
@@ -395,14 +431,7 @@ pub fn resolve_rust_import_with_tail(
         return None;
     }
 
-    let (file, tail) = match resolve_rust_path_core(index, from_file, &segments) {
-        RustPathMatch::Module { file, tail }
-        | RustPathMatch::SelfFile { file, tail }
-        | RustPathMatch::DirectFile { file, tail } => (file, tail),
-        RustPathMatch::CrateEntry { entry, tail } => (entry, tail),
-        RustPathMatch::UnresolvedLocal | RustPathMatch::External(_) => return None,
-    };
-
+    let (file, tail) = resolve_rust_path_core(index, from_file, &segments).file_and_tail()?;
     let owned_tail = tail.iter().map(|s| (*s).to_string()).collect();
     Some((file, owned_tail, is_wildcard))
 }
@@ -450,6 +479,13 @@ fn resolve_rust_import_inner(
         RustPathMatch::External(first) => return ResolveOutcome::External(first.to_string()),
     };
 
+    if follow_reexports
+        && let Some((module, name)) = scoped_name(index, &file, tail)
+        && let Some(target) = resolve_reexport_symbol(index, &module, &name)
+    {
+        return ResolveOutcome::Internal(target.to_owned());
+    }
+
     // When indexing a direct re-export, record the module even if the crate
     // root exports the name via another facade. Its table is not built yet.
     if follow_reexports
@@ -464,6 +500,66 @@ fn resolve_rust_import_inner(
         }
     }
     ResolveOutcome::Internal(file)
+}
+
+// Inline scopes are distinct modules for name lookup. Only physical files
+// can become targets in the resulting file graph.
+pub(super) fn module_key(file: &str, scope: &str) -> String {
+    if scope.is_empty() {
+        file.to_owned()
+    } else {
+        format!("{file}::{scope}")
+    }
+}
+
+fn scoped_name(index: &ProjectIndex, file: &str, tail: &[&str]) -> Option<(String, String)> {
+    let [first, _, ..] = tail else { return None };
+    let names = index.rust_local_bindings.get(file)?;
+    if !names.contains(*first) {
+        return None;
+    }
+    let path = tail.join("::");
+    // Probe prefixes from the exported name toward the root. Bound the number
+    // of probes by the known names, so a deep path with few scopes does not
+    // repeatedly hash all of its segments.
+    let scope = path
+        .rmatch_indices("::")
+        .take(names.len())
+        .find_map(|(i, _)| names.get(&path[..i]))
+        .or_else(|| {
+            names
+                .iter()
+                .filter(|scope| {
+                    path.strip_prefix(scope.as_str())
+                        .is_some_and(|s| s.starts_with("::"))
+                })
+                .max_by_key(|scope| scope.len())
+        })?;
+    let suffix = path.strip_prefix(scope)?.strip_prefix("::")?;
+    Some((
+        module_key(file, scope),
+        suffix.split("::").next()?.to_owned(),
+    ))
+}
+
+pub(super) fn forwarded_name(
+    index: &ProjectIndex,
+    from: &str,
+    target: &str,
+    specifier: &str,
+) -> Option<(String, String)> {
+    if !index.rust_local_bindings.contains_key(target) {
+        return None;
+    }
+    let parts: Vec<_> = specifier.split("::").filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let (file, tail) = resolve_rust_path_core(index, from, &parts).file_and_tail()?;
+    if file != target {
+        return None;
+    }
+    scoped_name(index, target, tail)
 }
 
 fn integration_test_crate_root(index: &ProjectIndex, from_file: &str) -> Option<(String, String)> {
@@ -501,7 +597,9 @@ fn resolve_reexport_symbol<'a>(
                 .reexport_originals
                 .get(&key)
                 .map_or(symbol, String::as_str);
-            named_target = Some(target.as_str());
+            if index.known_files.contains(target) {
+                named_target = Some(target.as_str());
+            }
             pending.push((target, original));
         } else if let Some(wildcards) = index.wildcard_reexports.get(file) {
             // Search wildcard branches in source order but never infer a match

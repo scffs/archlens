@@ -78,6 +78,17 @@ impl Item<'_, '_> {
         }
     }
 
+    /// Use the same file-relative specifier for an import and its exported name.
+    pub fn bind_file_path(&self, source: &str, specifier: &mut String) {
+        if self.path.is_empty() {
+            return;
+        }
+        self.bind_child(source, specifier);
+        if let Cow::Owned(path) = file_relative_path(self.path, specifier) {
+            *specifier = path;
+        }
+    }
+
     /// File stem relative to the containing Rust file's module directory.
     pub fn external_path(&self, source: &str) -> Option<String> {
         let name = node_text(self.node.child_by_field_name("name")?, source).trim();
