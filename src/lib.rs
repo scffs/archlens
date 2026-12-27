@@ -56,12 +56,13 @@ pub fn analyze_with_plugins(
         .unwrap_or_else(|_| config.root.clone());
 
     let scanned = scanner::scan_repository_with(config, |ext| plugins.language_for_extension(ext))?;
-    let parsed_files = plugins.parse_files(scanned, config.include_tests)?;
+    let parsed = plugins.parse_files(scanned, config.include_tests)?;
 
     let resolvers = resolver::BuiltinResolvers::new(&config.root);
     let mut file_graph = resolver::resolve_file_graph_with(
         &config.root,
-        &parsed_files,
+        &parsed.files,
+        parsed.rust_symbols,
         config.include_mod_decls,
         config.include_tests,
         |file| {
