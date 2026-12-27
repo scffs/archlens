@@ -43,32 +43,12 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
 }
 
 fn walk_resolution_symbols(container: Node<'_>, source: &str, out: &mut RustResolutionSymbols) {
-    let mut cursor = container.walk();
-    let mut pending_cfg_test = false;
-
-    for child in container.children(&mut cursor) {
+    let visit = |item: &crate::inline_modules::Item<'_, '_>| {
+        if item.test_only {
+            return;
+        }
+        let child = item.node;
         let kind = child.kind();
-
-        if kind == "attribute_item" {
-            if is_cfg_test_attr(child, source) {
-                pending_cfg_test = true;
-            }
-            continue;
-        }
-
-        if matches!(
-            kind,
-            "line_comment" | "block_comment" | "inner_attribute_item"
-        ) {
-            continue;
-        }
-
-        let skip_test_item = pending_cfg_test;
-        pending_cfg_test = false;
-        if skip_test_item {
-            continue;
-        }
-
         match kind {
             "type_item" | "const_item" | "static_item" | "macro_definition" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
@@ -100,19 +80,10 @@ fn walk_resolution_symbols(container: Node<'_>, source: &str, out: &mut RustReso
                     }
                 }
             }
-            "mod_item" => {
-                if let Some(body) = child.child_by_field_name("body") {
-                    let mod_name = child
-                        .child_by_field_name("name")
-                        .map_or("", |n| node_text(n, source));
-                    if !matches!(mod_name, "tests" | "test") {
-                        walk_resolution_symbols(body, source, out);
-                    }
-                }
-            }
             _ => {}
         }
-    }
+    };
+    crate::inline_modules::for_each_item(container, source, false, visit);
 }
 
 fn expand_use_tree_with_aliases(
@@ -185,40 +156,6 @@ fn collect_path_segments(node: Node<'_>, source: &str, out: &mut Vec<String>) {
         }
         _ => {}
     }
-}
-
-fn is_cfg_test_attr(node: Node<'_>, source: &str) -> bool {
-    let Some(attr) = node.named_child(0) else {
-        return false;
-    };
-    let Some(name) = attr.named_child(0) else {
-        return false;
-    };
-    let Some(args) = attr.child_by_field_name("arguments") else {
-        return false;
-    };
-    node_text(name, source) == "cfg" && cfg_token_tree_contains_test(args, source)
-}
-
-fn cfg_token_tree_contains_test(tree: Node<'_>, source: &str) -> bool {
-    let mut cursor = tree.walk();
-    let mut children = tree.named_children(&mut cursor).peekable();
-    while let Some(child) = children.next() {
-        if child.kind() == "identifier" {
-            match node_text(child, source) {
-                "test" => return true,
-                "all" | "any" => {
-                    if let Some(sub) = children.next()
-                        && cfg_token_tree_contains_test(sub, source)
-                    {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    false
 }
 
 /// Parse a `Cargo.toml` manifest if it defines a `[package]`.

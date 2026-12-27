@@ -16,6 +16,7 @@ pub mod resolver;
 pub mod scanner;
 pub mod unused_reexports;
 
+mod inline_modules;
 mod language;
 mod paths;
 
