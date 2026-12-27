@@ -959,7 +959,7 @@ fn rust_inline_reexports_resolve_qualified_names_and_forwarding_aliases() {
                 "src/lib.rs",
                 r"pub mod east {
     pub mod store;
-    pub use self::store::{Record as Entry, Stamp};
+    pub use self::store::{Record as Entry, Stamp, Record as Ticket};
 }
 pub mod west {
     pub mod store;
@@ -977,7 +977,8 @@ pub mod client;",
 use crate::west::Entry as Other;
 use crate::Primary;
 use crate::Secondary;
-pub fn use_all(_: Entry, _: Other, _: Stamp, _: Primary, _: Secondary) {}
+use crate::east::Ticket;
+pub fn use_all(_: Entry, _: Other, _: Stamp, _: Primary, _: Secondary, _: Ticket) {}
 ",
             ),
         ],
@@ -996,7 +997,7 @@ pub fn use_all(_: Entry, _: Other, _: Stamp, _: Primary, _: Secondary) {}
     assert_eq!(
         edges,
         [
-            ("src/east/store.rs", [1, 3].as_slice()),
+            ("src/east/store.rs", [1, 3, 5].as_slice()),
             ("src/west/store.rs", [2, 4].as_slice()),
         ]
     );

@@ -201,20 +201,25 @@ impl ProjectIndex {
         let mut wildcards = Vec::new();
 
         for pf in parsed_files {
-            // Built-in parsers emit imports in source order. Removing each
-            // match from the front should not move the remaining imports.
-            let mut remaining_aliases: VecDeque<_> = rust_aliased_reexports
-                .get(&pf.path)
-                .map_or_else(VecDeque::new, |entries| entries.iter().collect());
+            // Match each import once. A use group can export the same path
+            // under several names on the same line, in source order.
+            let mut remaining_aliases = HashMap::new();
+            if let Some(entries) = rust_aliased_reexports.get(&pf.path) {
+                for entry in entries {
+                    remaining_aliases
+                        .entry((entry.line, entry.specifier.as_str()))
+                        .or_insert_with(VecDeque::new)
+                        .push_back(entry);
+                }
+            }
 
             for raw in &pf.raw_imports {
                 if raw.kind != ImportKind::ReExport {
                     continue;
                 }
                 let aliased = remaining_aliases
-                    .iter()
-                    .position(|entry| entry.line == raw.line && entry.specifier == raw.specifier)
-                    .and_then(|pos| remaining_aliases.remove(pos));
+                    .get_mut(&(raw.line, raw.specifier.as_str()))
+                    .and_then(VecDeque::pop_front);
                 let outcome = resolver_for(pf).resolve_reexport(self, &pf.path, raw);
                 if let Some(ResolveOutcome::Internal(target)) = outcome
                     && self.known_files.contains(&target)
