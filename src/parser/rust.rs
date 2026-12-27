@@ -149,15 +149,8 @@ fn walk_items(container: Node<'_>, source: &str, state: &mut RustWalkState) {
             }
             _ => {}
         }
-        if !item.path.is_empty() {
-            for import in &mut state.imports[first..] {
-                item.bind_child(source, &mut import.specifier);
-                if let std::borrow::Cow::Owned(path) =
-                    inline_modules::file_relative_path(item.path, &import.specifier)
-                {
-                    import.specifier = path;
-                }
-            }
+        for import in &mut state.imports[first..] {
+            item.bind_file_path(source, &mut import.specifier);
         }
     };
     inline_modules::for_each_item(container, source, include_tests, visit);
