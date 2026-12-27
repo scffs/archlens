@@ -417,9 +417,9 @@ fn folder_ownership_counts_contributors_who_never_lead_a_file() {
     fs::create_dir(root.join("core")).expect("create folder");
     let files = ["core/a.ts", "core/b.ts"];
     for (name, paths, revisions) in [
+        ("Chris", &files[..], 2),
         ("Alice", &files[..1], 3),
         ("Bob", &files[1..], 3),
-        ("Chris", &files[..], 2),
     ] {
         let author = format!("{name} <{name}@example.invalid>");
         for version in 0..revisions {
@@ -453,14 +453,16 @@ fn folder_ownership_counts_contributors_who_never_lead_a_file() {
             .all(|node| (node.top_author_share - 0.6).abs() < f64::EPSILON)
     );
 
-    // A caller can still limit the history window when enriching an existing graph.
+    // Reusing the graph with a shorter window must drop ownership outside that window.
     let mut graph = report.file_graph;
     let recent =
         archlens::git::analyze_git_history(root, &mut graph, 180, 2).expect("recent edits");
-    assert_eq!((recent.commits_analyzed, recent.active_files), (2, 2));
-    for file in graph.files {
-        let metrics = file.git.expect("edits by Chris");
-        assert_eq!(metrics.top_author, "Chris");
-        assert_eq!(metrics.commits, 2);
-    }
+    assert_eq!((recent.commits_analyzed, recent.active_files), (2, 1));
+    assert!(graph.files[0].git.is_none());
+    let metrics = graph.files[1].git.as_ref().expect("edits by Bob");
+    assert_eq!(metrics.top_author, "Bob");
+    assert_eq!(metrics.commits, 2);
+
+    assert!(archlens::git::analyze_git_history(root, &mut graph, 180, 0).is_none());
+    assert!(graph.files.iter().all(|file| file.git.is_none()));
 }

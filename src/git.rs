@@ -24,7 +24,8 @@ struct FileAccumulator {
 
 /// Enrich `graph.files` with Git churn/hotspot/ownership metrics and return temporal couplings.
 ///
-/// Returns `None` cleanly if `root` is not inside a Git repository or `git` is unavailable.
+/// A successful Git read replaces any previous per-file metrics, including when
+/// the selected window is empty. Returns `None` for no commits or unavailable Git.
 pub fn analyze_git_history(
     root: &Path,
     graph: &mut FileGraph,
@@ -46,15 +47,14 @@ pub(crate) fn analyze_history(
     max_commits: usize,
 ) -> Option<History> {
     let history = HistoryLog::read(root, lookback_days, max_commits)?;
-    let file_index: HashMap<&str, usize> = graph
-        .files
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| (f.path.as_str(), idx))
-        .collect();
+    let mut degree = vec![0usize; graph.files.len()];
+    let mut file_index = HashMap::with_capacity(graph.files.len());
+    for (idx, file) in graph.files.iter_mut().enumerate() {
+        file.git = None;
+        file_index.insert(file.path.as_str(), idx);
+    }
 
     let mut static_pairs: HashSet<(usize, usize)> = HashSet::with_capacity(graph.edges.len());
-    let mut degree = vec![0usize; graph.files.len()];
     for e in &graph.edges {
         let from_idx = file_index.get(e.from.as_str()).copied();
         let to_idx = file_index.get(e.to.as_str()).copied();
@@ -166,7 +166,7 @@ pub(crate) fn analyze_history(
         })
         .collect();
 
-    // Build temporal couplings before mutating `graph.files`.
+    // Build temporal couplings before consuming the per-file counts.
     let mut temporal_couplings: Vec<TemporalCoupling> = cochanges
         .into_iter()
         .filter_map(|((idx_a, idx_b), shared)| {
