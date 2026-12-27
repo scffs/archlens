@@ -873,3 +873,78 @@ pub mod outer {
         [("src/outer/helper.rs", [3, 4, 6].as_slice())]
     );
 }
+
+#[test]
+fn rust_inline_super_keeps_local_bindings_in_the_same_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(
+        dir.path(),
+        &[
+            ("src/lib.rs", "pub mod feature;"),
+            (
+                "src/feature.rs",
+                r"use std::io::Read as Reader;
+pub use std::io::Write as Writer;
+pub use worker::Task as Alias;
+pub fn run() {}
+const LIMIT: usize = 1;
+macro_rules! define_error { (enum $name:ident {}) => { enum $name {} } }
+define_error! { enum Generated {} }
+#[cfg(test)]
+mod support { pub struct Context; }
+#[cfg(test)]
+mod tests {
+    use super::{run, LIMIT, Reader, Writer, Generated, support::Context, Alias};
+    use super::*;
+    use super::worker::Task;
+}
+mod worker;",
+            ),
+            ("src/feature/worker.rs", "pub struct Task;"),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    config.include_tests = true;
+    let graph = analyze(&config).expect("analyze test imports").file_graph;
+    let feature = graph
+        .files
+        .iter()
+        .find(|f| f.path == "src/feature.rs")
+        .unwrap();
+    assert_eq!(feature.unresolved_imports, [] as [String; 0]);
+    let edges: Vec<_> = graph
+        .edges
+        .iter()
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect();
+    assert_eq!(edges, [("src/feature.rs", "src/feature/worker.rs")]);
+    assert_eq!(graph.edges[0].lines, [3, 12, 14]);
+}
+
+#[test]
+fn rust_inline_super_preserves_unresolved_references() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(
+        dir.path(),
+        &[(
+            "src/lib.rs",
+            "mod missing; use self::Missing; mod caller { use super::{Missing, missing::Item, absent::*}; use crate::Unknown; }",
+        )],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let graph = analyze(&config)
+        .expect("analyze missing imports")
+        .file_graph;
+    assert_eq!(
+        graph.files[0].unresolved_imports,
+        [
+            "crate::Unknown",
+            "self::Missing",
+            "self::absent::*",
+            "self::missing::Item"
+        ]
+    );
+    assert_eq!(graph.edges, [] as [archlens::FileEdge; 0]);
+}
