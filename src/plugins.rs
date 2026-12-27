@@ -3,9 +3,11 @@ use std::path::Path;
 
 use crate::domain::model::ParsedFile;
 pub use crate::domain::projection::ViewProvider;
+use crate::error::Result;
 use crate::language::Language;
-use crate::parser::{LanguageParser, builtin_parser};
+use crate::parser::{self, LanguageParser, builtin_parser};
 use crate::resolver::ImportResolver;
+use crate::scanner::{self, ScannedFile};
 
 /// Extensions supplied by the caller for a single analysis pipeline.
 #[derive(Default)]
@@ -115,7 +117,39 @@ impl<'a> AnalysisPlugins<'a> {
             .or_else(|| Language::from_normalized_extension(&extension))
     }
 
-    pub(crate) fn parser(&self, language: Language, path: &Path) -> &dyn LanguageParser {
+    pub(crate) fn parse_files(
+        &self,
+        scanned: Vec<ScannedFile>,
+        include_tests: bool,
+    ) -> Result<Vec<ParsedFile>> {
+        let mut parsed_files = Vec::with_capacity(scanned.len());
+        if self.parsers.is_empty() && self.sources.is_empty() {
+            scanner::process_sources(
+                &scanned,
+                |file, source| {
+                    parser::parse_source(&file.rel_path, source, file.language, include_tests)
+                },
+                |_, parsed| parsed_files.push(parsed),
+            )?;
+        } else {
+            // Caller-supplied parsers can keep thread-local state and need not be Sync.
+            for file in scanned {
+                let mut parsed = parser::parse_file_with(
+                    &file.abs_path,
+                    &file.rel_path,
+                    self.parser(file.language, &file.abs_path),
+                    include_tests,
+                )?;
+                // Source identity comes from discovery. Parsers supply the file's syntax facts.
+                parsed.path = file.rel_path;
+                parsed.language = file.language;
+                parsed_files.push(parsed);
+            }
+        }
+        Ok(parsed_files)
+    }
+
+    fn parser(&self, language: Language, path: &Path) -> &dyn LanguageParser {
         let source_parser = source_extension(path)
             .and_then(|extension| self.sources.get(&extension))
             .and_then(|source| source.parser);

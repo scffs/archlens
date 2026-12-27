@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AnalysisConfig;
 use crate::domain::model::{ImportKind, RawImport};
-use crate::error::{ArchLensError, Result};
+use crate::error::Result;
 use crate::language::Language;
 use crate::paths::build_glob_set;
 use crate::resolver::{BuiltinResolvers, ImportResolver, ProjectIndex, ResolveOutcome, rust};
@@ -143,39 +143,37 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
     let mut reexports = Vec::new();
     let mut reexports_by_module: HashMap<ModuleKey, Vec<SymbolKey>> = HashMap::new();
 
-    for file in &scanned {
-        let source =
-            std::fs::read_to_string(&file.abs_path).map_err(|source| ArchLensError::Io {
-                path: file.abs_path.clone(),
-                source,
-            })?;
-        let caller = &file.rel_path;
-        let extraction = extract_file(caller, &source, file.language)?;
-        match file.language {
-            Language::Rust => {
-                for name in &extraction.test_modules {
-                    test_files.extend(rust::collect_cfg_test_mod_files(
-                        &index.known_files,
-                        caller,
-                        name,
-                    ));
+    scanner::process_sources(
+        &scanned,
+        |file, source| extract_file(&file.rel_path, source, file.language),
+        |file, extraction| {
+            let caller = &file.rel_path;
+            match file.language {
+                Language::Rust => {
+                    for name in &extraction.test_modules {
+                        test_files.extend(rust::collect_cfg_test_mod_files(
+                            &index.known_files,
+                            caller,
+                            name,
+                        ));
+                    }
+                    collect_rust_usages(&index, caller, &extraction, &mut graph);
                 }
-                collect_rust_usages(&index, caller, &extraction, &mut graph);
+                Language::TypeScript | Language::JavaScript | Language::Vue => {
+                    let resolver = resolvers.for_language(file.language);
+                    collect_js_ts_usages(&index, resolver, caller, &extraction, &mut graph);
+                }
+                Language::Python | Language::Go => return,
             }
-            Language::TypeScript | Language::JavaScript | Language::Vue => {
-                let resolver = resolvers.for_language(file.language);
-                collect_js_ts_usages(&index, resolver, caller, &extraction, &mut graph);
-            }
-            Language::Python | Language::Go => continue,
-        }
 
-        for item in &extraction.reexports {
-            if has_local_identifier_use(item, &extraction) {
-                graph.used_symbols.insert(item.key());
+            for item in &extraction.reexports {
+                if has_local_identifier_use(item, &extraction) {
+                    graph.used_symbols.insert(item.key());
+                }
             }
-        }
-        reexports.extend(extraction.reexports);
-    }
+            reexports.extend(extraction.reexports);
+        },
+    )?;
 
     // A test module can be declared in a file scanned after the module itself.
     let mut candidates = Vec::new();

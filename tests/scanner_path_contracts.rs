@@ -158,3 +158,46 @@ fn incomplete_walks_cannot_pass_as_empty_scans() {
         assert!(excluded.status.success(), "{excluded:?}");
     }
 }
+
+#[test]
+fn repository_scans_keep_source_order_across_many_files_and_report_the_first_unreadable_file() {
+    let temp = TempDir::new().expect("temporary repository");
+    let root = temp.path();
+    let mut config = AnalysisConfig::new(root);
+    config.git.enabled = false;
+    fs::write(root.join("source.ts"), "export const value = 1;\n").unwrap();
+    let paths: Vec<_> = (0..97).map(|id| format!("api_{id:03}.ts")).collect();
+    for path in paths.iter().rev() {
+        fs::write(root.join(path), "export { value } from './source';\n").unwrap();
+    }
+    fs::write(
+        root.join("caller.ts"),
+        "import { value } from './api_032';\n",
+    )
+    .unwrap();
+
+    let report = archlens::analyze(&config).expect("analyze all entry points");
+    let edges: Vec<_> = report
+        .file_graph
+        .edges
+        .iter()
+        .filter(|edge| edge.to == "source.ts")
+        .map(|edge| &edge.from)
+        .collect();
+    assert_eq!(edges, paths.iter().collect::<Vec<_>>());
+
+    let unused = archlens::find_unused_reexports(&config).expect("check entry points");
+    let unused_paths: Vec<_> = unused.unused.iter().map(|item| &item.file).collect();
+    let expected: Vec<_> = paths.iter().filter(|path| *path != "api_032.ts").collect();
+    assert_eq!(unused_paths, expected);
+
+    let first = root.join("api_017.ts");
+    fs::write(&first, [0xff]).unwrap();
+    fs::write(root.join("api_018.ts"), [0xff]).unwrap();
+    for error in [
+        archlens::analyze(&config).unwrap_err(),
+        archlens::find_unused_reexports(&config).unwrap_err(),
+    ] {
+        assert!(matches!(error, ArchLensError::Io { path, .. } if path == first));
+    }
+}
