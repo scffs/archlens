@@ -18,8 +18,16 @@ pub(super) struct ReExportItem {
     pub module_path: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum BindingScope {
+    Local,
+    File,
+    Public,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct RustRef {
+    pub scope: BindingScope,
     pub specifier: String,
     pub local_binding: Option<String>,
     pub reexport_symbol: Option<String>,
@@ -178,6 +186,7 @@ fn qualify_use(references: &mut Vec<RustRef>, parent: usize, child: usize) {
         // The alias is itself a re-export. Only a live forwarding chain
         // should count it as used.
         references.push(RustRef {
+            scope: BindingScope::Local,
             specifier: format!("self::{name}"),
             local_binding: None,
             reexport_symbol: import.reexport_symbol.clone(),
@@ -252,6 +261,7 @@ fn inspect_rust_node(
                     && is_rust_path_candidate(first)
                 {
                     out.rust_refs.push(RustRef {
+                        scope: BindingScope::Local,
                         specifier: segs.join("::"),
                         local_binding: None,
                         reexport_symbol: None,
@@ -335,6 +345,7 @@ fn collect_rust_token_tree_paths(
                     && is_rust_path_candidate(first)
                 {
                     out.rust_refs.push(RustRef {
+                        scope: BindingScope::Local,
                         specifier: segs.join("::"),
                         local_binding: None,
                         reexport_symbol: None,
@@ -368,15 +379,23 @@ fn collect_rust_use(
     in_cfg_test: bool,
     out: &mut FileExtraction,
 ) {
-    let mut is_pub = false;
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "visibility_modifier" {
-            is_pub = true;
-            break;
+    let visibility = node
+        .children(&mut cursor)
+        .find(|child| child.kind() == "visibility_modifier")
+        .map(|child| node_text(child, source));
+    let scope = if node
+        .parent()
+        .is_some_and(|parent| parent.kind() == "source_file")
+    {
+        if visibility == Some("pub") {
+            BindingScope::Public
+        } else {
+            BindingScope::File
         }
-    }
-
+    } else {
+        BindingScope::Local
+    };
     let Some(arg) = node.child_by_field_name("argument") else {
         return;
     };
@@ -385,7 +404,7 @@ fn collect_rust_use(
         let binding = alias
             .or_else(|| segments.last().map(String::as_str))
             .filter(|name| *name != "*");
-        let reexport_symbol = if is_pub
+        let reexport_symbol = if visibility.is_some()
             && !in_cfg_test
             && let Some(symbol) = binding
             && !matches!(symbol, "_" | "self" | "super" | "crate")
@@ -403,6 +422,7 @@ fn collect_rust_use(
         };
 
         out.rust_refs.push(RustRef {
+            scope,
             specifier,
             local_binding: binding.map(str::to_owned),
             reexport_symbol,
