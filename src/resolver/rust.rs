@@ -3,7 +3,7 @@ use std::path::Path;
 
 use tree_sitter::{Node, Parser, Tree};
 
-use super::module_paths::RustModulePaths;
+use super::module_paths::{ModuleImports, RustModulePaths};
 use crate::domain::model::{ImportKind, RawImport};
 pub use crate::inline_modules::current_module_dir;
 use crate::paths::{join_posix, parent_dir, path_is_under};
@@ -20,6 +20,7 @@ pub(crate) struct AliasedReExport {
 #[derive(Debug, Default)]
 pub(crate) struct RustResolutionSymbols {
     pub(crate) module_paths: Vec<(String, Option<String>)>,
+    pub(super) imports: ModuleImports,
     pub(crate) extra_decls: Vec<String>,
     pub(crate) local_bindings: HashSet<String>,
     pub(crate) aliased_reexports: Vec<AliasedReExport>,
@@ -78,6 +79,7 @@ fn walk_resolution_symbols(
     out: &mut RustResolutionSymbols,
 ) {
     let active_modules = std::cell::OnceCell::new();
+    let test_imports = std::cell::OnceCell::new();
     let visit = |item: &crate::inline_modules::Item<'_, '_>| {
         if item.node.kind() == "mod_item" {
             if let Some((name, path)) = item.path_override(file, source) {
@@ -99,10 +101,20 @@ fn walk_resolution_symbols(
             }
             return;
         }
+        let child = item.node;
         if item.test_only {
+            if child.kind() != "use_declaration" {
+                return;
+            }
+            let active = test_imports.get_or_init(|| {
+                imports
+                    .iter()
+                    .map(|raw| (raw.line, raw.specifier.as_str()))
+                    .collect::<HashSet<_>>()
+            });
+            collect_use_bindings(item, source, out, Some(active));
             return;
         }
-        let child = item.node;
         let kind = child.kind();
         match kind {
             "type_item" | "const_item" | "static_item" | "macro_definition" => {
@@ -113,41 +125,69 @@ fn walk_resolution_symbols(
                     }
                 }
             }
-            "use_declaration" => {
-                let mut uc = child.walk();
-                let is_pub = child
-                    .children(&mut uc)
-                    .any(|c| c.kind() == "visibility_modifier");
-                if is_pub && let Some(arg) = child.child_by_field_name("argument") {
-                    let line = child.start_position().row + 1;
-                    let scope = item.path.join("::");
-                    if let Some(module) = item.path.first() {
-                        out.local_bindings.insert(module.clone());
-                        out.local_bindings.insert(scope.clone());
-                    }
-                    crate::rust_use::for_each_use(arg, source, |segments, alias, _| {
-                        if alias.is_none() && item.path.is_empty() {
-                            return;
-                        }
-                        let Some(name) = alias.or_else(|| segments.last().map(String::as_str))
-                        else {
-                            return;
-                        };
-                        let mut specifier = segments.join("::");
-                        item.bind_file_path(source, &mut specifier);
-                        out.aliased_reexports.push(AliasedReExport {
-                            specifier,
-                            alias: name.to_owned(),
-                            scope: scope.clone(),
-                            line,
-                        });
-                    });
-                }
-            }
+            "use_declaration" => collect_use_bindings(item, source, out, None),
             _ => {}
         }
     };
     crate::inline_modules::for_each_item(container, source, false, visit);
+}
+
+fn collect_use_bindings(
+    item: &crate::inline_modules::Item<'_, '_>,
+    source: &str,
+    out: &mut RustResolutionSymbols,
+    active: Option<&HashSet<(usize, &str)>>,
+) {
+    let child = item.node;
+    let Some(arg) = child.child_by_field_name("argument") else {
+        return;
+    };
+    let mut cursor = child.walk();
+    let public = child
+        .children(&mut cursor)
+        .any(|node| node.kind() == "visibility_modifier");
+    let line = child.start_position().row + 1;
+    let scope = if item.path.is_empty() {
+        None
+    } else if public {
+        Some(item.path.join("::"))
+    } else {
+        return;
+    };
+    crate::rust_use::for_each_use(arg, source, |path, alias, _| {
+        let Some(name) = alias.or_else(|| path.last().map(String::as_str)) else {
+            return;
+        };
+        let mut specifier = path.join("::");
+        item.bind_file_path(source, &mut specifier);
+        if active.is_some_and(|uses| !uses.contains(&(line, specifier.as_str()))) {
+            return;
+        }
+        let scope = if let Some(scope) = &scope {
+            out.local_bindings.insert(item.path[0].clone());
+            out.local_bindings.insert(scope.clone());
+            scope.clone()
+        } else {
+            // Different conditional imports can occupy the same name.
+            // Avoid guessing which one the compiler enables.
+            if !matches!(name, "*" | "_") {
+                out.imports
+                    .entry(name.to_string())
+                    .and_modify(|previous| *previous = None)
+                    .or_insert_with(|| Some(specifier.clone()));
+            }
+            if !public || alias.is_none() {
+                return;
+            }
+            String::new()
+        };
+        out.aliased_reexports.push(AliasedReExport {
+            specifier,
+            alias: name.to_owned(),
+            scope,
+            line,
+        });
+    });
 }
 
 // Imports, inline modules and names introduced by item macros are
@@ -383,27 +423,105 @@ fn module_match<'a>(
         .map(|(file, tail)| RustPathMatch::Module { file, tail })
 }
 
+pub(super) fn crate_root(index: &ProjectIndex, from_file: &str) -> (String, Option<String>) {
+    let context = index
+        .rust_module_paths
+        .parent(from_file)
+        .unwrap_or(from_file);
+    integration_test_crate_root(index, context).map_or_else(
+        || {
+            (
+                crate_src_dir_for(index, context),
+                crate_entry_file_for(index, context),
+            )
+        },
+        |(dir, main_file)| (dir, Some(main_file)),
+    )
+}
+
+pub(super) fn parent_module<'a>(
+    index: &'a ProjectIndex,
+    from_file: &'a str,
+    ups: usize,
+) -> (String, Option<&'a str>) {
+    let mut base = module_dir(index, from_file);
+    let mut parent = Some(from_file);
+    for _ in 0..ups {
+        parent = parent.and_then(|file| index.rust_module_paths.parent(file));
+        if let Some(file) = parent {
+            base = module_dir(index, file);
+        } else {
+            base = parent_dir(&base);
+            parent = [
+                format!("{base}.rs"),
+                join_posix(&base, "mod.rs"),
+                join_posix(&base, "lib.rs"),
+                join_posix(&base, "main.rs"),
+            ]
+            .iter()
+            .find_map(|path| index.known_files.get(path).map(String::as_str));
+        }
+    }
+    (base, parent)
+}
+
+#[derive(Clone, Copy)]
+enum ModuleLookup {
+    // The unused-export API needs the binding site to count references.
+    Binding,
+    // Graph edges point at the module behind the binding.
+    Target,
+}
+
+fn imported_module<'a>(
+    index: &ProjectIndex,
+    owner: &str,
+    segments: &'a [&'a str],
+    lookup: ModuleLookup,
+) -> Option<RustPathMatch<'a>> {
+    let (name, rest) = segments.split_first()?;
+    let target = index.rust_module_paths.imports.get(owner)?.get(*name)?;
+    if matches!(lookup, ModuleLookup::Binding) {
+        return Some(RustPathMatch::DirectFile {
+            file: owner.to_owned(),
+            tail: segments,
+        });
+    }
+    let dir = module_dir(index, target);
+    Some(
+        module_match(index, Some(target), &dir, rest).unwrap_or_else(|| RustPathMatch::Module {
+            file: target.to_owned(),
+            tail: rest,
+        }),
+    )
+}
+
+// A private import belongs to its module. Crossing a crate boundary uses
+// the public re-export table instead.
+fn local_module_match<'a>(
+    index: &ProjectIndex,
+    owner: Option<&str>,
+    base: &str,
+    segments: &'a [&'a str],
+    lookup: ModuleLookup,
+) -> Option<RustPathMatch<'a>> {
+    owner
+        .and_then(|file| imported_module(index, file, segments, lookup))
+        .or_else(|| module_match(index, owner, base, segments))
+}
+
 fn resolve_rust_path_core<'a>(
     index: &ProjectIndex,
     from_file: &str,
     segments: &'a [&'a str],
+    lookup: ModuleLookup,
 ) -> RustPathMatch<'a> {
     match segments[0] {
         "crate" => {
-            let context = index
-                .rust_module_paths
-                .parent(from_file)
-                .unwrap_or(from_file);
-            let (src_dir, entry) = integration_test_crate_root(index, context).map_or_else(
-                || {
-                    (
-                        crate_src_dir_for(index, context),
-                        crate_entry_file_for(index, context),
-                    )
-                },
-                |(dir, main_file)| (dir, Some(main_file)),
-            );
-            if let Some(found) = module_match(index, entry.as_deref(), &src_dir, &segments[1..]) {
+            let (src_dir, entry) = crate_root(index, from_file);
+            if let Some(found) =
+                local_module_match(index, entry.as_deref(), &src_dir, &segments[1..], lookup)
+            {
                 return found;
             }
             if let Some(entry) = entry {
@@ -416,7 +534,9 @@ fn resolve_rust_path_core<'a>(
         }
         "self" => {
             let mod_dir = module_dir(index, from_file);
-            if let Some(found) = module_match(index, Some(from_file), &mod_dir, &segments[1..]) {
+            if let Some(found) =
+                local_module_match(index, Some(from_file), &mod_dir, &segments[1..], lookup)
+            {
                 return found;
             }
             if index.known_files.contains(from_file) {
@@ -432,25 +552,9 @@ fn resolve_rust_path_core<'a>(
             while ups < segments.len() && segments[ups] == "super" {
                 ups += 1;
             }
-            let mut base = module_dir(index, from_file);
-            let mut parent = Some(from_file);
-            for _ in 0..ups {
-                parent = parent.and_then(|file| index.rust_module_paths.parent(file));
-                if let Some(file) = parent {
-                    base = module_dir(index, file);
-                } else {
-                    base = parent_dir(&base);
-                    parent = [
-                        format!("{base}.rs"),
-                        join_posix(&base, "mod.rs"),
-                        join_posix(&base, "lib.rs"),
-                        join_posix(&base, "main.rs"),
-                    ]
-                    .iter()
-                    .find_map(|path| index.known_files.get(path).map(String::as_str));
-                }
-            }
-            if let Some(found) = module_match(index, parent, &base, &segments[ups..]) {
+            let (base, parent) = parent_module(index, from_file, ups);
+            if let Some(found) = local_module_match(index, parent, &base, &segments[ups..], lookup)
+            {
                 return found;
             }
             if let Some(file) = parent {
@@ -462,6 +566,9 @@ fn resolve_rust_path_core<'a>(
             RustPathMatch::UnresolvedLocal
         }
         first => {
+            if let Some(found) = imported_module(index, from_file, segments, lookup) {
+                return found;
+            }
             if let Some(krate) = index.rust_crates.get(first) {
                 if let Some(found) = module_match(
                     index,
@@ -524,7 +631,8 @@ pub fn resolve_rust_import_with_tail(
         return None;
     }
 
-    let (file, tail) = resolve_rust_path_core(index, from_file, &segments).file_and_tail()?;
+    let (file, tail) = resolve_rust_path_core(index, from_file, &segments, ModuleLookup::Binding)
+        .file_and_tail()?;
     let owned_tail = tail.iter().map(|s| (*s).to_string()).collect();
     Some((file, owned_tail, is_wildcard))
 }
@@ -550,7 +658,8 @@ fn resolve_rust_import_inner(
         return ResolveOutcome::External(String::new());
     }
 
-    let (file, tail, require_symbol) = match resolve_rust_path_core(index, from_file, &segments) {
+    let resolved = resolve_rust_path_core(index, from_file, &segments, ModuleLookup::Target);
+    let (file, tail, require_symbol) = match resolved {
         RustPathMatch::Module { file, tail } | RustPathMatch::DirectFile { file, tail } => {
             (file, tail, false)
         }
@@ -648,7 +757,8 @@ pub(super) fn forwarded_name(
     if parts.is_empty() {
         return None;
     }
-    let (file, tail) = resolve_rust_path_core(index, from, &parts).file_and_tail()?;
+    let (file, tail) =
+        resolve_rust_path_core(index, from, &parts, ModuleLookup::Target).file_and_tail()?;
     if file != target {
         return None;
     }

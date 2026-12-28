@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
+pub(super) type ModuleImports = HashMap<String, Option<String>>;
+
 // Group declarations by the number of segments they consume. Even for a
 // very long import we only probe actual declaration depths in this file.
 #[derive(Debug, Default)]
@@ -28,12 +30,14 @@ impl Children {
     }
 }
 
-/// Literal module paths belong to the declaring file. Two Cargo test
+/// Module paths and imported module names are local to each file. Two Cargo test
 /// binaries can share a directory and assign the same name to different files.
 #[derive(Debug, Default)]
 pub struct RustModulePaths {
     pub(super) children: HashMap<String, Children>,
     relocated: HashMap<String, Option<String>>,
+    // Only accessible by local paths, never via another workspace crate.
+    pub(super) imports: HashMap<String, HashMap<String, String>>,
 }
 
 impl RustModulePaths {

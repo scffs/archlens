@@ -348,6 +348,288 @@ fn binary_and_library_roots_can_map_the_same_name_independently() {
 }
 
 #[test]
+fn private_imports_of_exported_modules_follow_the_declaring_test_binary() {
+    let root = project(&[
+        (
+            "Cargo.toml",
+            r#"[package]
+name = "alias-model"
+version = "0.1.0"
+edition = "2024""#,
+        ),
+        ("src/lib.rs", "pub mod url;"),
+        ("src/url.rs", "pub const VALUE:u8 = 0;"),
+        (
+            "tests/suite/main.rs",
+            r#"#[path="../support/mod.rs"] mod support;
+use db::url;
+use db::marker as tag;
+pub use support::database as db;
+mod reader;"#,
+        ),
+        ("tests/support/mod.rs", "pub mod database;"),
+        (
+            "tests/support/database.rs",
+            r#"#[path="postgres_url.rs"] pub mod url;
+#[path="marker.rs"] pub mod marker;"#,
+        ),
+        ("tests/support/postgres_url.rs", "pub const VALUE:u8 = 60;"),
+        ("tests/support/marker.rs", "pub const EXTRA:u8 = 3;"),
+        (
+            "tests/suite/reader.rs",
+            "use crate::url;
+use crate::tag;
+pub fn value() -> u8 {url::VALUE + tag::EXTRA}",
+        ),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.include_tests = true;
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    assert_eq!(report.unresolved_import_count, 0);
+    assert_eq!(
+        targets(&report, "tests/suite/main.rs"),
+        [
+            "tests/support/database.rs",
+            "tests/support/marker.rs",
+            "tests/support/postgres_url.rs"
+        ]
+    );
+    assert_eq!(
+        targets(&report, "tests/suite/reader.rs"),
+        ["tests/support/marker.rs", "tests/support/postgres_url.rs"]
+    );
+    for file in &report.file_graph.files {
+        assert!(
+            file.external_imports.is_empty(),
+            "{}: {:?}",
+            file.path,
+            file.external_imports
+        );
+    }
+}
+
+#[test]
+fn imported_modules_stay_local_to_their_owning_crate() {
+    let root = project(&[
+        (
+            "library/Cargo.toml",
+            r#"[package]
+name="tools"
+version="0.1.0""#,
+        ),
+        (
+            "library/src/lib.rs",
+            "pub mod shelf;
+use self::shelf::records as private;
+mod reader;",
+        ),
+        ("library/src/shelf.rs", "pub mod records;"),
+        ("library/src/shelf/records.rs", "pub const VALUE:u8=11;"),
+        (
+            "library/src/reader.rs",
+            "use super::private as local;
+pub fn read()->u8{local::VALUE}",
+        ),
+        ("client/main.rs", "use tools::private::VALUE;"),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    assert_eq!(
+        targets(&report, "library/src/reader.rs"),
+        ["library/src/shelf/records.rs"]
+    );
+    let reader = report
+        .file_graph
+        .edges
+        .iter()
+        .find(|e| e.from == "library/src/reader.rs")
+        .unwrap();
+    assert_eq!(reader.lines, [1, 2]);
+    assert!(!targets(&report, "client/main.rs").contains(&"library/src/shelf/records.rs"));
+}
+
+#[test]
+fn cyclic_aliases_and_nested_or_inactive_imports_cannot_supply_root_modules() {
+    let root = project(&[
+        (
+            "src/lib.rs",
+            "mod details; mod reader;
+use a as b;
+use b as a;
+mod inner {use crate::details::data as hidden;}
+#[cfg(test)] use details::data as testing;
+fn run(){use crate::details::data as block;}",
+        ),
+        ("src/details.rs", "pub mod data;"),
+        ("src/details/data.rs", "pub const VALUE:u8=1;"),
+        (
+            "src/reader.rs",
+            "use crate::a;
+use crate::hidden;
+use crate::testing;
+use crate::block;",
+        ),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    let reader = report
+        .file_graph
+        .files
+        .iter()
+        .find(|f| f.path == "src/reader.rs")
+        .unwrap();
+    assert_eq!(
+        reader.unresolved_imports,
+        [
+            "crate::a",
+            "crate::block",
+            "crate::hidden",
+            "crate::testing"
+        ]
+    );
+    assert_eq!(targets(&report, "src/reader.rs"), [] as [&str; 0]);
+}
+
+#[test]
+fn active_test_aliases_and_flat_test_bindings_resolve_scoped_references() {
+    let root = project(&[
+        (
+            "Cargo.toml",
+            r#"[package]
+name="test-bindings"
+version="0.1.0""#,
+        ),
+        (
+            "src/lib.rs",
+            "mod details;\n#[cfg(test)] use details::data as temp;\nmod reader;",
+        ),
+        ("src/details.rs", "pub mod data;"),
+        ("src/details/data.rs", "pub const VALUE:u8=1;"),
+        (
+            "src/reader.rs",
+            "#[cfg(test)] use crate::temp;\n#[cfg(test)] pub fn read()->u8{temp::VALUE}",
+        ),
+        (
+            "tests/suite.rs",
+            r#"#[path="shared/mod.rs"] mod kit;
+use kit::data as values;
+fn get() -> u8 { values::VALUE }"#,
+        ),
+        ("tests/shared/mod.rs", "pub mod data;"),
+        ("tests/shared/data.rs", "pub const VALUE:u8=3;"),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    assert_eq!(
+        targets(&analyze(&config).unwrap(), "src/reader.rs"),
+        [] as [&str; 0]
+    );
+    config.include_tests = true;
+    let report = analyze(&config).unwrap();
+    assert_eq!(report.unresolved_import_count, 0);
+    for (from, to, lines) in [
+        ("tests/suite.rs", "tests/shared/data.rs", [2, 3]),
+        ("src/reader.rs", "src/details/data.rs", [1, 2]),
+    ] {
+        let edge = report
+            .file_graph
+            .edges
+            .iter()
+            .find(|e| e.from == from && e.to == to)
+            .unwrap();
+        assert_eq!(edge.lines, lines);
+    }
+}
+
+#[test]
+fn ambiguous_imports_and_values_do_not_create_module_links() {
+    let root = project(&[
+        (
+            "src/lib.rs",
+            "mod a;
+mod b;
+mod reader;
+#[cfg(unix)] use a::nested as selected;
+#[cfg(windows)] use b::nested as selected;
+use a::Data as value;",
+        ),
+        ("src/a.rs", "pub struct Data; pub mod nested;"),
+        ("src/a/nested.rs", "pub const VALUE:u8=1;"),
+        ("src/a/Data.rs", "pub const VALUE:u8=99;"),
+        ("src/b.rs", "pub mod nested;"),
+        ("src/b/nested.rs", "pub const VALUE:u8=2;"),
+        (
+            "src/reader.rs",
+            "use crate::selected::VALUE;\nuse crate::value::VALUE as OTHER;",
+        ),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    assert_eq!(targets(&report, "src/reader.rs"), [] as [&str; 0]);
+    assert_eq!(report.unresolved_import_count, 2);
+}
+
+#[test]
+fn private_alias_cannot_take_a_public_name_from_the_same_line() {
+    let root = project(&[
+        (
+            "src/lib.rs",
+            "mod records; mod reader;\nuse records::Entry as Local; pub use records::Entry as Public;",
+        ),
+        ("src/records.rs", "pub struct Entry;"),
+        ("src/reader.rs", "use crate::Public;"),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    assert_eq!(report.unresolved_import_count, 0);
+    assert_eq!(targets(&report, "src/reader.rs"), ["src/records.rs"]);
+}
+
+#[test]
+fn direct_lookup_keeps_the_reexport_site_and_analysis_follows_its_target() {
+    let files = [
+        (
+            "src/lib.rs",
+            "mod records; pub use records::shelf as public; mod reader;",
+        ),
+        ("src/records.rs", "pub mod shelf;"),
+        ("src/records/shelf.rs", "pub struct Value;"),
+        ("src/reader.rs", "use crate::public::Value;"),
+    ];
+    let root = project(&files);
+    let parsed = files
+        .iter()
+        .map(|(path, source)| {
+            archlens::parser::parse_source(path, source, archlens::Language::Rust, false).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let index = archlens::resolver::ProjectIndex::build(root.path(), &parsed);
+    assert_eq!(
+        archlens::resolver::rust::resolve_rust_import_with_tail(
+            &index,
+            "src/reader.rs",
+            "crate::public::Value"
+        ),
+        Some((
+            "src/lib.rs".into(),
+            vec!["public".into(), "Value".into()],
+            false
+        ))
+    );
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    assert_eq!(
+        targets(&analyze(&config).unwrap(), "src/reader.rs"),
+        ["src/records/shelf.rs"]
+    );
+}
+
+#[test]
 fn an_unresolved_self_path_in_a_redirected_file_is_still_a_diagnostic() {
     let root = project(&[
         ("src/lib.rs", r#"#[path = "real/values.rs"] mod api;"#),

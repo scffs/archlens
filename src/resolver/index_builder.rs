@@ -7,6 +7,7 @@ use crate::domain::model::{ImportKind, Language, ParsedFile};
 use crate::paths::{join_posix, normalize_rel_path, parent_dir};
 use crate::resolver::dispatch::BuiltinResolvers;
 use crate::resolver::index::{ImportResolver, ProjectIndex, ResolveOutcome};
+use crate::resolver::module_paths::ModuleImports;
 use crate::resolver::rust::{AliasedReExport, extract_rust_resolution_symbols};
 use crate::resolver::{go, js_ts, python, rust};
 
@@ -33,6 +34,7 @@ impl ProjectIndex {
         );
         let mut rust_aliased_reexports: HashMap<String, Vec<AliasedReExport>> = HashMap::new();
 
+        let mut rust_imports = HashMap::new();
         for pf in parsed_files.clone() {
             let mut decl_set: HashSet<String> =
                 pf.declarations.iter().map(|d| d.name.clone()).collect();
@@ -44,6 +46,9 @@ impl ProjectIndex {
                     })
                 });
                 decl_set.extend(extra.extra_decls);
+                if !extra.imports.is_empty() {
+                    rust_imports.insert(pf.path.clone(), extra.imports);
+                }
                 if !extra.module_paths.is_empty() {
                     index
                         .rust_module_paths
@@ -87,6 +92,7 @@ impl ProjectIndex {
                     })
                 }),
         );
+        index.rust_module_paths.imports = module_imports(&index, &rust_imports);
         // Populate re-export index for Rust (`pub use`) and TS/JS (`export ... from`).
         index.build_reexport_table(parsed_files, resolver_for, &rust_aliased_reexports);
 
@@ -97,9 +103,6 @@ impl ProjectIndex {
         &mut self,
         declarations: impl Iterator<Item = (&'a str, &'a str)>,
     ) {
-        if self.rust_module_paths.children.is_empty() {
-            return;
-        }
         // A conventional child can lead to a redirected file or be declared
         // inside one. Only declared children can shadow a symbol at that site.
         for (file, name) in declarations {
@@ -313,6 +316,84 @@ impl ProjectIndex {
             self.wildcard_reexports.entry(src).or_default().push(tgt);
         }
     }
+}
+
+// Only link named imports whose entire path leads to declared files.
+// An enum or a function in a module does not introduce a new module.
+fn declared_path<'a>(index: &'a ProjectIndex, mut file: &'a str, path: &str) -> Option<&'a str> {
+    for name in path.split("::").filter(|name| !name.is_empty()) {
+        file = index.rust_module_paths.declared(file, name)?.as_deref()?;
+    }
+    index.known_files.get(file).map(String::as_str)
+}
+
+fn module_imports(
+    index: &ProjectIndex,
+    uses: &HashMap<String, ModuleImports>,
+) -> HashMap<String, HashMap<String, String>> {
+    type Binding<'a> = (&'a str, &'a str);
+    let mut result = HashMap::<String, HashMap<String, String>>::new();
+    let mut pending = HashMap::<Binding<'_>, Vec<(Binding<'_>, &str)>>::new();
+    let mut ready = Vec::new();
+    for (file, items) in uses {
+        let root = std::cell::OnceCell::new();
+        for (name, spelling) in items {
+            let Some(path) = spelling.as_deref() else {
+                continue;
+            };
+            let (owner, path) = if let Some(path) = path.strip_prefix("crate::") {
+                let Some(entry) = root
+                    .get_or_init(|| rust::crate_root(index, file).1)
+                    .as_ref()
+                    .and_then(|entry| index.known_files.get(entry))
+                else {
+                    continue;
+                };
+                (entry.as_str(), path)
+            } else if path.starts_with("super::") {
+                let ups = path
+                    .split("::")
+                    .take_while(|part| matches!(*part, "super"))
+                    .count();
+                let Some(parent) = rust::parent_module(index, file, ups).1 else {
+                    continue;
+                };
+                (parent, path.trim_start_matches("super::"))
+            } else {
+                (file.as_str(), path.strip_prefix("self::").unwrap_or(path))
+            };
+            let key = (file.as_str(), name.as_str());
+            let (prefix, rest) = path.split_once("::").unwrap_or((path, ""));
+            if uses
+                .get(owner)
+                .is_some_and(|bindings| bindings.contains_key(prefix))
+            {
+                pending
+                    .entry((owner, prefix))
+                    .or_default()
+                    .push((key, rest));
+            } else if let Some(target) = declared_path(index, owner, path) {
+                ready.push((key, target));
+            }
+        }
+    }
+    // A binding depends on at most one leading name. Visit it once, in
+    // dependency order. A cycle without a concrete file never becomes ready.
+    while let Some((key, target)) = ready.pop() {
+        let (file, name) = key;
+        result
+            .entry(file.to_string())
+            .or_default()
+            .insert(name.to_string(), target.to_string());
+        if let Some(users) = pending.remove(&key) {
+            for (user, rest) in users {
+                if let Some(child) = declared_path(index, target, rest) {
+                    ready.push((user, child));
+                }
+            }
+        }
+    }
+    result
 }
 
 fn tsconfig_name_priority(file_name: &str) -> u8 {
