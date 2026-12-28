@@ -366,3 +366,172 @@ fn an_unresolved_self_path_in_a_redirected_file_is_still_a_diagnostic() {
     assert_eq!(values.unresolved_imports, ["self::missing::T"]);
     assert_eq!(targets(&report, "src/real/values.rs"), [] as [&str; 0]);
 }
+
+#[test]
+fn callers_before_the_module_owner_use_the_redirected_exports() {
+    let root = project(&[
+        (
+            "src/consumer.rs",
+            r"use crate::api::VALUE;
+use crate::api as public;
+fn read() -> u8 { VALUE + public::ALIAS }",
+        ),
+        (
+            "src/lib.rs",
+            r#"pub mod consumer;
+#[path="types/live.rs"] pub mod api;
+mod definitions;"#,
+        ),
+        ("src/api.rs", "pub use crate::definitions::VALUE;"),
+        (
+            "src/types/live.rs",
+            r"pub use crate::definitions::VALUE;
+pub use crate::definitions::ALIAS;
+pub use crate::definitions::UNUSED;",
+        ),
+        (
+            "src/definitions.rs",
+            r"pub const VALUE:u8=27;
+pub const ALIAS:u8=2;
+pub const UNUSED:u8=7;",
+        ),
+    ]);
+    let result = find_unused_reexports(&AnalysisConfig::new(root.path())).unwrap();
+    let unused: Vec<_> = result
+        .unused
+        .iter()
+        .map(|item| (item.file.as_str(), item.symbol.as_str()))
+        .collect();
+    assert_eq!(
+        unused,
+        [("src/api.rs", "VALUE"), ("src/types/live.rs", "UNUSED")]
+    );
+}
+
+#[test]
+fn glob_imports_and_test_callers_follow_nested_module_declarations() {
+    let root = project(&[
+        (
+            "src/lib.rs",
+            r#"#[path="shared/mod.rs"] pub mod api;
+mod definitions;
+#[cfg(test)]
+#[path="fixtures/helper.rs"] mod smoke;"#,
+        ),
+        (
+            "src/fixtures/helper.rs",
+            r"use crate::api::public::*;
+use crate::api::other::USED;",
+        ),
+        ("src/shared/mod.rs", "pub mod public; pub mod other;"),
+        (
+            "src/shared/public.rs",
+            "pub use crate::definitions::EXPORTED;",
+        ),
+        (
+            "src/shared/other.rs",
+            "pub use crate::definitions::{USED, UNUSED};",
+        ),
+        (
+            "src/definitions.rs",
+            "pub const EXPORTED:u8=1;pub const USED:u8=2;pub const UNUSED:u8=3;",
+        ),
+    ]);
+    let result = find_unused_reexports(&AnalysisConfig::new(root.path())).unwrap();
+    let unused: Vec<_> = result
+        .unused
+        .iter()
+        .map(|item| item.symbol.as_str())
+        .collect();
+    assert_eq!(unused, ["UNUSED"]);
+}
+
+#[test]
+fn comments_and_raw_identifiers_do_not_hide_file_modules() {
+    let root = project(&[
+        (
+            "src/lib.rs",
+            r#"#[path="internal.rs"]pub mod/* {} */r#struct;
+use crate::r#struct::Display;"#,
+        ),
+        ("src/internal.rs", "pub use std::fmt::Display;"),
+    ]);
+    let result = find_unused_reexports(&AnalysisConfig::new(root.path())).unwrap();
+    assert_eq!(result.reexports_checked, 1);
+    assert_eq!(result.unused, []);
+}
+
+#[test]
+fn an_alias_can_cross_another_file_boundary_before_the_export() {
+    let root = project(&[
+        (
+            "src/lib.rs",
+            r#"#[path="shared/mod.rs"] pub mod api;
+pub mod model;
+pub mod caller;"#,
+        ),
+        (
+            "src/model.rs",
+            "pub const ONE:u32 = 41; pub const TWO:u32 = 2;",
+        ),
+        (
+            "src/shared/mod.rs",
+            r#"pub mod store;
+#[path="conn.rs"] pub mod storage;"#,
+        ),
+        ("src/shared/store.rs", "pub use crate::model::{ONE,TWO};"),
+        ("src/shared/conn.rs", "pub use crate::model::{ONE,TWO};"),
+        (
+            "src/caller.rs",
+            "use crate::api as relay;
+pub fn read()->u32 {relay::store::ONE + relay::storage::TWO}",
+        ),
+    ]);
+    let result = find_unused_reexports(&AnalysisConfig::new(root.path())).unwrap();
+    let unused: Vec<_> = result
+        .unused
+        .iter()
+        .map(|item| (item.file.as_str(), item.symbol.as_str()))
+        .collect();
+    assert_eq!(
+        unused,
+        [
+            ("src/shared/conn.rs", "ONE"),
+            ("src/shared/store.rs", "TWO")
+        ]
+    );
+}
+
+#[test]
+fn cargo_library_names_and_bare_redirects_survive_alias_resolution() {
+    let root = project(&[
+        (
+            "Cargo.toml",
+            r#"[package]
+name="different-project"
+version="0.1.0"
+[lib]
+name="public_api""#,
+        ),
+        (
+            "src/lib.rs",
+            r#"#[path="internal.rs"] pub mod exports;
+use exports::Display;"#,
+        ),
+        (
+            "src/internal.rs",
+            "pub use std::fmt::{Debug, Display, Write};",
+        ),
+        ("tests/external.rs", "use public_api::exports::Debug;"),
+    ]);
+    let result = find_unused_reexports(&AnalysisConfig::new(root.path())).unwrap();
+    assert_eq!(result.reexports_checked, 3);
+    assert_eq!(
+        result
+            .unused
+            .iter()
+            .map(|item| item.symbol.as_str())
+            .collect::<Vec<_>>(),
+        ["Write"]
+    );
+}
