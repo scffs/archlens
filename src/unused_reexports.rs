@@ -17,10 +17,12 @@ use crate::domain::model::{ImportKind, RawImport};
 use crate::error::Result;
 use crate::language::Language;
 use crate::paths::build_glob_set;
-use crate::resolver::{BuiltinResolvers, ImportResolver, ProjectIndex, ResolveOutcome, rust};
+use crate::resolver::{
+    BuiltinResolvers, ImportResolver, ProjectIndex, ResolveOutcome, RustModulePaths, rust,
+};
 use crate::scanner;
 
-use self::extract::{FileExtraction, ReExportItem, extract_file};
+use self::extract::{FileExtraction, ReExportItem, RustRef, ScopedPathRef, extract_file};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SymbolKey {
@@ -51,23 +53,19 @@ impl ReExportItem {
     }
 }
 
-type ModuleTarget = (String, Vec<String>);
-type LocalModuleBindings = HashMap<(Vec<String>, String), Vec<ModuleTarget>>;
-
-/// Keep the resolved path once. Constructing a separate module path for
-/// every possible symbol on it would copy a quadratic number of segments.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct ResolvedRustPath {
+struct RustCaller {
     file: String,
-    segments: Vec<String>,
-    first_symbol: usize,
-    // Most paths are ordinary references and need no forwarding key.
-    forwarded_by: Option<Box<SymbolKey>>,
+    modules: Vec<String>,
+    references: Vec<RustRef>,
+    scoped: Vec<ScopedPathRef>,
 }
+
+type LocalModuleBindings<'a> = HashMap<(&'a [String], &'a str), Vec<String>>;
+
+type ExportsByName<'a> = HashMap<(&'a str, &'a str), Vec<&'a SymbolKey>>;
 
 #[derive(Debug, Default)]
 struct UsageGraph {
-    rust_paths: HashSet<ResolvedRustPath>,
     used_symbols: HashSet<SymbolKey>,
     wildcard_used: HashSet<ModuleKey>,
     reexport_edges: HashMap<SymbolKey, Vec<ReexportTarget>>,
@@ -143,7 +141,7 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
     })?;
     let entry_points = build_glob_set(&config.unused_reexports.entry_points)?;
     let ignored = build_glob_set(&config.unused_reexports.ignore)?;
-    let index = ProjectIndex::from_paths(
+    let mut index = ProjectIndex::from_paths(
         &config.root,
         scanned
             .iter()
@@ -152,14 +150,33 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
     let resolvers = BuiltinResolvers::new(&config.root);
     let mut graph = UsageGraph::default();
     let mut test_files = HashSet::new();
+    // A bare module name must occur in a scanned path or be a workspace
+    // crate. The extractor already qualifies declared children (including
+    // #[path] overrides) with self:: and follows local use aliases.
+    let mut roots = HashSet::from(["self", "super", "crate"]);
+    roots.extend(index.rust_crates.keys().map(String::as_str));
+    roots.extend(
+        scanned
+            .iter()
+            .filter_map(|file| file.rel_path.strip_suffix(".rs"))
+            .flat_map(|path| path.split('/')),
+    );
+    let mut module_paths = RustModulePaths::default();
+    let mut rust_callers = Vec::new();
     let mut reexports = Vec::new();
     let mut reexports_by_module: HashMap<ModuleKey, Vec<SymbolKey>> = HashMap::new();
 
     scanner::process_sources(
         &scanned,
-        |file, source| extract_file(&file.rel_path, source, file.language),
+        |file, source| extract_file(&file.rel_path, source, file.language, &roots),
         |file, extraction| {
             let caller = &file.rel_path;
+            for item in &extraction.reexports {
+                if has_local_identifier_use(item, &extraction) {
+                    graph.used_symbols.insert(item.key());
+                }
+            }
+
             match file.language {
                 Language::Rust => {
                     for name in &extraction.test_modules {
@@ -169,19 +186,21 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
                             name,
                         ));
                     }
-                    collect_rust_usages(&index, caller, &extraction, &mut graph);
+                    if !extraction.rust_module_paths.is_empty() {
+                        module_paths.register(caller, extraction.rust_module_paths);
+                    }
+                    rust_callers.push(RustCaller {
+                        file: caller.clone(),
+                        modules: extraction.rust_modules,
+                        references: extraction.rust_refs,
+                        scoped: extraction.scoped_paths,
+                    });
                 }
                 Language::TypeScript | Language::JavaScript | Language::Vue => {
                     let resolver = resolvers.for_language(file.language);
                     collect_js_ts_usages(&index, resolver, caller, &extraction, &mut graph);
                 }
                 Language::Python | Language::Go => return,
-            }
-
-            for item in &extraction.reexports {
-                if has_local_identifier_use(item, &extraction) {
-                    graph.used_symbols.insert(item.key());
-                }
             }
             reexports.extend(extraction.reexports);
         },
@@ -209,7 +228,8 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
         }
     }
 
-    match_rust_paths(&mut graph, &reexports_by_module);
+    index.rust_module_paths = module_paths;
+    resolve_rust_callers(&mut index, rust_callers, &mut graph, &reexports_by_module);
     propagate_usages(&mut graph, &reexports_by_module);
 
     let reexports_checked = candidates.len();
@@ -241,34 +261,59 @@ pub fn find_unused_reexports(config: &AnalysisConfig) -> Result<UnusedReexportsR
     })
 }
 
-fn match_rust_paths(graph: &mut UsageGraph, reexports: &HashMap<ModuleKey, Vec<SymbolKey>>) {
-    // All declarations are known now, including ones scanned after their callers.
-    let mut by_name: HashMap<(&str, &str), Vec<&SymbolKey>> = HashMap::new();
+fn resolve_rust_callers(
+    index: &mut ProjectIndex,
+    callers: Vec<RustCaller>,
+    graph: &mut UsageGraph,
+    reexports: &HashMap<ModuleKey, Vec<SymbolKey>>,
+) {
+    // Declarations can be scanned after their callers. Connect them before
+    // resolving imports so that each source needs only one parse.
+    index.connect_rust_modules(callers.iter().flat_map(|caller| {
+        caller
+            .modules
+            .iter()
+            .map(|name| (caller.file.as_str(), name.as_str()))
+    }));
+    let mut by_name = ExportsByName::new();
     for key in reexports.values().flatten() {
         by_name
             .entry((&key.file, &key.symbol))
             .or_default()
             .push(key);
     }
-    for path in std::mem::take(&mut graph.rust_paths) {
-        for (depth, name) in path.segments.iter().enumerate().skip(path.first_symbol) {
-            let Some(keys) = by_name.get(&(path.file.as_str(), name.as_str())) else {
-                continue;
-            };
-            let Some(target) = keys
-                .iter()
-                .copied()
-                .find(|key| key.mod_path == path.segments[..depth])
-            else {
-                continue;
-            };
-            if let Some(from) = path.forwarded_by.as_deref() {
-                if target != from {
-                    graph.add_edge(from.clone(), ReexportTarget::Symbol(target.clone()));
-                }
-            } else {
-                graph.used_symbols.insert(target.clone());
+    for caller in callers {
+        collect_rust_usages(index, &caller, graph, &by_name);
+    }
+}
+
+// Probe the declared names as each path is resolved. Neither unrelated
+// paths nor a copy of every possible prefix needs to live in the graph.
+fn match_rust_path(
+    graph: &mut UsageGraph,
+    by_name: &ExportsByName<'_>,
+    file: &str,
+    segments: &[String],
+    first_symbol: usize,
+    forwarded_by: Option<&SymbolKey>,
+) {
+    for (depth, name) in segments.iter().enumerate().skip(first_symbol) {
+        let Some(keys) = by_name.get(&(file, name.as_str())) else {
+            continue;
+        };
+        let Some(target) = keys
+            .iter()
+            .copied()
+            .find(|key| key.mod_path == segments[..depth])
+        else {
+            continue;
+        };
+        if let Some(from) = forwarded_by {
+            if target != from {
+                graph.add_edge(from.clone(), ReexportTarget::Symbol(target.clone()));
             }
+        } else {
+            graph.used_symbols.insert(target.clone());
         }
     }
 }
@@ -326,13 +371,14 @@ fn propagate_usages(
 
 fn collect_rust_usages(
     index: &ProjectIndex,
-    caller_path: &str,
-    extraction: &FileExtraction,
+    caller: &RustCaller,
     graph: &mut UsageGraph,
+    by_name: &ExportsByName<'_>,
 ) {
-    let mut local_module_bindings: LocalModuleBindings = HashMap::new();
+    let caller_path = caller.file.as_str();
+    let mut local_module_bindings = LocalModuleBindings::new();
 
-    for r in &extraction.rust_refs {
+    for r in &caller.references {
         let path = crate::inline_modules::file_relative_path(&r.in_mod_path, &r.specifier);
         let Some((target_file, tail_owned, is_wildcard)) =
             rust::resolve_rust_import_with_tail(index, caller_path, &path)
@@ -353,29 +399,30 @@ fn collect_rust_usages(
 
         if let Some(binding) = &r.local_binding {
             local_module_bindings
-                .entry((r.in_mod_path.clone(), binding.clone()))
+                .entry((&r.in_mod_path, binding))
                 .or_default()
-                .push((target_file.clone(), tail_owned.clone()));
+                .push(path.into_owned());
         }
 
-        graph.rust_paths.insert(ResolvedRustPath {
-            file: target_file,
-            segments: tail_owned,
-            first_symbol: 0,
-            forwarded_by: r.reexport_symbol.as_ref().map(|name| {
-                Box::new(SymbolKey {
-                    file: caller_path.to_string(),
-                    mod_path: r.in_mod_path.clone(),
-                    symbol: name.clone(),
-                })
-            }),
+        let forwarded_by = r.reexport_symbol.as_ref().map(|name| SymbolKey {
+            file: caller_path.to_string(),
+            mod_path: r.in_mod_path.clone(),
+            symbol: name.clone(),
         });
+        match_rust_path(
+            graph,
+            by_name,
+            &target_file,
+            &tail_owned,
+            0,
+            forwarded_by.as_ref(),
+        );
     }
 
     // Resolve `binding::Symbol` or `binding::submod::Symbol` for imported modules/namespaces,
     // searching from the innermost enclosing inline module up to the file root.
-    for scoped in &extraction.scoped_paths {
-        let Some(first) = scoped.segments.first() else {
+    for scoped in &caller.scoped {
+        let Some((first, rest)) = scoped.segments.split_first() else {
             continue;
         };
         let Some(targets) =
@@ -383,28 +430,29 @@ fn collect_rust_usages(
         else {
             continue;
         };
-        for (target_file, base_mod) in targets {
-            // A qualified use through a module alias counts even if the alias
-            // refers back to the enclosing module.
-            let mut segments = base_mod.clone();
-            segments.extend_from_slice(&scoped.segments[1..]);
-            graph.rust_paths.insert(ResolvedRustPath {
-                file: target_file.clone(),
-                segments,
-                first_symbol: base_mod.len(),
-                forwarded_by: None,
-            });
+        // A child after an alias can be a separate file with its own
+        // #[path]. Resolve the whole spelling in the importing file.
+        let suffix = rest.join("::");
+        for prefix in targets {
+            let path = format!("{prefix}::{suffix}");
+            let Some((file, segments, _)) =
+                rust::resolve_rust_import_with_tail(index, caller_path, &path)
+            else {
+                continue;
+            };
+            let first_symbol = segments.len().saturating_sub(rest.len());
+            match_rust_path(graph, by_name, &file, &segments, first_symbol, None);
         }
     }
 }
 
 fn resolve_scoped_binding<'a>(
-    bindings: &'a LocalModuleBindings,
-    in_mod_path: &[String],
-    name: &str,
-) -> Option<&'a Vec<ModuleTarget>> {
+    bindings: &'a LocalModuleBindings<'_>,
+    in_mod_path: &'a [String],
+    name: &'a str,
+) -> Option<&'a Vec<String>> {
     for depth in (0..=in_mod_path.len()).rev() {
-        let key = (in_mod_path[..depth].to_vec(), name.to_string());
+        let key = (&in_mod_path[..depth], name);
         if let Some(targets) = bindings.get(&key) {
             return Some(targets);
         }

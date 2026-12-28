@@ -18,7 +18,7 @@ pub(super) struct ReExportItem {
     pub module_path: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct RustRef {
     pub specifier: String,
     pub local_binding: Option<String>,
@@ -26,7 +26,7 @@ pub(super) struct RustRef {
     pub in_mod_path: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ScopedPathRef {
     pub segments: Vec<String>,
     pub in_mod_path: Vec<String>,
@@ -52,6 +52,8 @@ pub(super) struct JsReexportRef {
 pub(super) struct FileExtraction {
     pub reexports: Vec<ReExportItem>,
     pub test_modules: Vec<String>,
+    pub rust_modules: Vec<String>,
+    pub rust_module_paths: Vec<(String, Option<String>)>,
     pub rust_refs: Vec<RustRef>,
     pub js_imports: Vec<JsImportRef>,
     pub js_reexports: Vec<JsReexportRef>,
@@ -65,9 +67,10 @@ pub(super) fn extract_file(
     rel_path: &str,
     source: &str,
     language: Language,
+    roots: &HashSet<&str>,
 ) -> Result<FileExtraction> {
     match language {
-        Language::Rust => extract_rust(rel_path, source),
+        Language::Rust => extract_rust(rel_path, source, roots),
         Language::TypeScript => extract_js_ts(rel_path, source, &ts_language_for_path(rel_path), 0),
         Language::JavaScript => extract_js_ts(
             rel_path,
@@ -80,7 +83,7 @@ pub(super) fn extract_file(
     }
 }
 
-fn extract_rust(rel_path: &str, source: &str) -> Result<FileExtraction> {
+fn extract_rust(rel_path: &str, source: &str, roots: &HashSet<&str>) -> Result<FileExtraction> {
     let mut out = FileExtraction::default();
     let Some(tree) = parse_tree(&tree_sitter_rust::LANGUAGE.into(), "rust", source)? else {
         return Ok(out);
@@ -95,6 +98,31 @@ fn extract_rust(rel_path: &str, source: &str) -> Result<FileExtraction> {
         |item| walk_rust_items(item, rel_path, source, &mut out),
     );
     resolve_use_aliases(&mut out.rust_refs);
+    out.rust_refs.retain(|r| {
+        r.specifier
+            .split("::")
+            .next()
+            .is_some_and(|first| roots.contains(first))
+    });
+    // Duplicate uses no longer carry ordering information after alias resolution.
+    out.rust_refs.sort_unstable();
+    out.rust_refs.dedup();
+    out.rust_refs.shrink_to_fit();
+    // Keep qualified references only for bindings that can still point
+    // inside this workspace. Other paths are handled by rust_refs.
+    let names: HashSet<_> = out
+        .rust_refs
+        .iter()
+        .filter_map(|r| r.local_binding.as_deref())
+        .collect();
+    out.scoped_paths.retain(|path| {
+        path.segments
+            .first()
+            .is_some_and(|name| names.contains(name.as_str()))
+    });
+    out.scoped_paths.sort_unstable();
+    out.scoped_paths.dedup();
+    out.scoped_paths.shrink_to_fit();
     Ok(out)
 }
 
@@ -166,6 +194,11 @@ fn walk_rust_items(
     out: &mut FileExtraction,
 ) {
     if item.node.kind() == "mod_item" {
+        if let Some(mapping) = item.path_override(rel_path, source) {
+            out.rust_module_paths.push(mapping);
+        } else if let Some(name) = item.external_path(source) {
+            out.rust_modules.push(name);
+        }
         if item.test_only
             && let Some(name) = item.test_path(rel_path, source)
         {
