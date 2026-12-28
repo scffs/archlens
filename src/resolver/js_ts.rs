@@ -130,7 +130,9 @@ fn load_tsconfig_chain(
     let Ok(raw) = std::fs::read_to_string(abs_path) else {
         return;
     };
-    let cleaned = strip_jsonc(&raw);
+    let Some(cleaned) = strip_jsonc(&raw) else {
+        return;
+    };
     let Ok(json) = serde_json::from_str::<Value>(&cleaned) else {
         return;
     };
@@ -224,91 +226,53 @@ fn load_tsconfig_chain(
     active.remove(abs_path);
 }
 
-/// Strip `//` line comments, `/* ... */` block comments, and trailing commas from JSONC text.
-fn strip_jsonc(input: &str) -> String {
-    let mut no_comments = Vec::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    let mut in_string = false;
-    let mut escaped = false;
+/// Keep quoted text intact and replace comments with whitespace so tokens cannot merge.
+fn strip_jsonc(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    let mut comma = None;
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            no_comments.push(b);
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
+    while let Some(ch) = chars.next() {
+        let token = match ch {
+            '/' if chars.as_str().starts_with('/') => {
+                let _ = chars
+                    .by_ref()
+                    .find(|c| matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}'));
+                ' '
             }
-            i += 1;
+            '/' if let Some(comment) = chars.as_str().strip_prefix('*') => {
+                chars = comment.split_once("*/")?.1.chars();
+                ' '
+            }
+            // TypeScript treats zero-width spaces and the byte order mark as trivia.
+            '\u{200b}' | '\u{feff}' => ' ',
+            c if c.is_whitespace() => ' ',
+            other => other,
+        };
+        if token == ' ' {
+            out.push(' ');
             continue;
         }
 
-        if b == b'"' {
-            in_string = true;
-            no_comments.push(b'"');
-            i += 1;
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+        // The next non-whitespace token decides whether a comma was trailing.
+        if matches!(token, ']' | '}')
+            && let Some(offset) = comma
+        {
+            out.truncate(offset);
+        }
+        comma = (token == ',').then_some(out.len());
+        out.push(token);
+        if token == '"' {
+            loop {
+                let literal = chars.next()?;
+                out.push(literal);
+                match literal {
+                    '"' => break,
+                    '\\' => out.push(chars.next()?),
+                    _ => {}
+                }
             }
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-        } else {
-            no_comments.push(b);
-            i += 1;
         }
     }
-
-    let no_comments =
-        String::from_utf8(no_comments).expect("stripping ASCII comment delimiters preserves UTF-8");
-    let chars: Vec<char> = no_comments.chars().collect();
-    let mut out = String::with_capacity(no_comments.len());
-    let mut idx = 0;
-    let mut inside_str = false;
-    let mut esc = false;
-
-    while idx < chars.len() {
-        let ch = chars[idx];
-        if inside_str {
-            out.push(ch);
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                inside_str = false;
-            }
-            idx += 1;
-            continue;
-        }
-        if ch == '"' {
-            inside_str = true;
-            out.push(ch);
-            idx += 1;
-            continue;
-        }
-        if ch == ',' {
-            let mut look = idx + 1;
-            while look < chars.len() && chars[look].is_whitespace() {
-                look += 1;
-            }
-            if look < chars.len() && matches!(chars[look], '}' | ']') {
-                idx += 1;
-                continue;
-            }
-        }
-        out.push(ch);
-        idx += 1;
-    }
-
-    out
+    Some(out)
 }
