@@ -487,13 +487,25 @@ fn imported_module<'a>(
             tail: segments,
         });
     }
-    let dir = module_dir(index, target);
-    Some(
-        module_match(index, Some(target), &dir, rest).unwrap_or_else(|| RustPathMatch::Module {
-            file: target.to_owned(),
-            tail: rest,
-        }),
-    )
+    // A named module wins over a guessed filename. Keep the next binding
+    // visible to the caller and avoid probing the entire suffix at each hop.
+    let next_binding = rest.first().is_some_and(|next| {
+        index
+            .rust_module_paths
+            .imports
+            .get(target)
+            .is_some_and(|names| names.contains_key(*next))
+    });
+    if !next_binding {
+        let dir = module_dir(index, target);
+        if let Some(found) = module_match(index, Some(target), &dir, rest) {
+            return Some(found);
+        }
+    }
+    Some(RustPathMatch::Module {
+        file: target.to_owned(),
+        tail: rest,
+    })
 }
 
 // A private import belongs to its module. Crossing a crate boundary uses
@@ -570,17 +582,23 @@ fn resolve_rust_path_core<'a>(
                 return found;
             }
             if let Some(krate) = index.rust_crates.get(first) {
-                if let Some(found) = module_match(
-                    index,
-                    krate.lib_entry.as_deref().or(krate.bin_entry.as_deref()),
-                    &krate.src_dir,
-                    &segments[1..],
-                ) {
+                let entry = krate.lib_entry.as_deref().or(krate.bin_entry.as_deref());
+                // An exported module can have a namesake file that the crate
+                // never declares. Private imports do not cross this boundary.
+                if let Some(owner) = entry
+                    && let Some(found) = imported_module(index, owner, &segments[1..], lookup)
+                    && index
+                        .reexports
+                        .contains_key(&(owner.to_owned(), segments[1].to_owned()))
+                {
                     return found;
                 }
-                if let Some(entry) = krate.lib_entry.clone().or_else(|| krate.bin_entry.clone()) {
+                if let Some(found) = module_match(index, entry, &krate.src_dir, &segments[1..]) {
+                    return found;
+                }
+                if let Some(entry) = entry {
                     return RustPathMatch::DirectFile {
-                        file: entry,
+                        file: entry.to_owned(),
                         tail: &segments[1..],
                     };
                 }
@@ -621,6 +639,19 @@ pub fn resolve_rust_import_with_tail(
     from_file: &str,
     specifier: &str,
 ) -> Option<(String, Vec<String>, bool)> {
+    resolve_rust_usage(index, from_file, specifier, None)
+}
+
+type ModuleVisitor<'a> = dyn FnMut(&str, &str) + 'a;
+
+/// With a visitor, follow re-exported modules and report each binding on
+/// the way to the member. Otherwise return the first binding site.
+pub(crate) fn resolve_rust_usage(
+    index: &ProjectIndex,
+    from_file: &str,
+    specifier: &str,
+    visit: Option<&mut ModuleVisitor<'_>>,
+) -> Option<(String, Vec<String>, bool)> {
     let cleaned = specifier.trim_start_matches("::");
     let is_wildcard = cleaned == "*" || cleaned.ends_with("::*");
     let segments: Vec<&str> = cleaned
@@ -631,8 +662,23 @@ pub fn resolve_rust_import_with_tail(
         return None;
     }
 
-    let (file, tail) = resolve_rust_path_core(index, from_file, &segments, ModuleLookup::Binding)
-        .file_and_tail()?;
+    let (mut file, mut tail) =
+        resolve_rust_path_core(index, from_file, &segments, ModuleLookup::Binding)
+            .file_and_tail()?;
+    if let Some(visit) = visit {
+        // Each hop consumes at least the name of the module, even in a cycle.
+        while let Some(found) = imported_module(index, &file, tail, ModuleLookup::Target) {
+            if index.rust_crates.contains_key(segments[0])
+                && !index
+                    .reexports
+                    .contains_key(&(file.clone(), tail[0].to_owned()))
+            {
+                return None;
+            }
+            visit(&file, tail[0]);
+            (file, tail) = found.file_and_tail()?;
+        }
+    }
     let owned_tail = tail.iter().map(|s| (*s).to_string()).collect();
     Some((file, owned_tail, is_wildcard))
 }

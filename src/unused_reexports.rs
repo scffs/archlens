@@ -22,7 +22,9 @@ use crate::resolver::{
 };
 use crate::scanner;
 
-use self::extract::{FileExtraction, ReExportItem, RustRef, ScopedPathRef, extract_file};
+use self::extract::{
+    BindingScope, FileExtraction, ReExportItem, RustRef, ScopedPathRef, extract_file,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SymbolKey {
@@ -275,6 +277,8 @@ fn resolve_rust_callers(
             .iter()
             .map(|name| (caller.file.as_str(), name.as_str()))
     }));
+    connect_module_bindings(index, &callers);
+
     let mut by_name = ExportsByName::new();
     for key in reexports.values().flatten() {
         by_name
@@ -285,6 +289,34 @@ fn resolve_rust_callers(
     for caller in callers {
         collect_rust_usages(index, &caller, graph, &by_name);
     }
+}
+
+fn connect_module_bindings(index: &mut ProjectIndex, callers: &[RustCaller]) {
+    // File imports are visible to their descendants. Only unrestricted
+    // pub use declarations can supply names for another crate.
+    let mut imports = HashMap::new();
+    let mut public = Vec::new();
+    for caller in callers {
+        let mut bindings = HashMap::new();
+        for r in &caller.references {
+            let Some(name) = r.local_binding.as_deref() else {
+                continue;
+            };
+            match r.scope {
+                BindingScope::Local => continue,
+                BindingScope::Public => public.push((caller.file.as_str(), name)),
+                BindingScope::File => {}
+            }
+            bindings
+                .entry(name.to_owned())
+                .and_modify(|previous| *previous = None)
+                .or_insert_with(|| Some(r.specifier.clone()));
+        }
+        if !bindings.is_empty() {
+            imports.insert(caller.file.clone(), bindings);
+        }
+    }
+    index.connect_rust_bindings(&imports, public);
 }
 
 // Probe the declared names as each path is resolved. Neither unrelated
@@ -298,23 +330,30 @@ fn match_rust_path(
     forwarded_by: Option<&SymbolKey>,
 ) {
     for (depth, name) in segments.iter().enumerate().skip(first_symbol) {
-        let Some(keys) = by_name.get(&(file, name.as_str())) else {
-            continue;
-        };
-        let Some(target) = keys
-            .iter()
-            .copied()
-            .find(|key| key.mod_path == segments[..depth])
-        else {
-            continue;
-        };
-        if let Some(from) = forwarded_by {
-            if target != from {
-                graph.add_edge(from.clone(), ReexportTarget::Symbol(target.clone()));
-            }
-        } else {
-            graph.used_symbols.insert(target.clone());
+        match_rust_symbol(graph, by_name, file, &segments[..depth], name, forwarded_by);
+    }
+}
+
+fn match_rust_symbol(
+    graph: &mut UsageGraph,
+    by_name: &ExportsByName<'_>,
+    file: &str,
+    module: &[String],
+    name: &str,
+    forwarded_by: Option<&SymbolKey>,
+) {
+    let Some(target) = by_name
+        .get(&(file, name))
+        .and_then(|keys| keys.iter().copied().find(|key| key.mod_path == module))
+    else {
+        return;
+    };
+    if let Some(from) = forwarded_by {
+        if target != from {
+            graph.add_edge(from.clone(), ReexportTarget::Symbol(target.clone()));
         }
+    } else {
+        graph.used_symbols.insert(target.clone());
     }
 }
 
@@ -380,9 +419,19 @@ fn collect_rust_usages(
 
     for r in &caller.references {
         let path = crate::inline_modules::file_relative_path(&r.in_mod_path, &r.specifier);
-        let Some((target_file, tail_owned, is_wildcard)) =
-            rust::resolve_rust_import_with_tail(index, caller_path, &path)
-        else {
+        let forwarded_by = r.reexport_symbol.as_ref().map(|name| SymbolKey {
+            file: caller_path.to_string(),
+            mod_path: r.in_mod_path.clone(),
+            symbol: name.clone(),
+        });
+        let Some((target_file, tail_owned, is_wildcard)) = rust::resolve_rust_usage(
+            index,
+            caller_path,
+            &path,
+            Some(&mut |file, alias| {
+                match_rust_symbol(graph, by_name, file, &[], alias, forwarded_by.as_ref());
+            }),
+        ) else {
             continue;
         };
 
@@ -404,11 +453,6 @@ fn collect_rust_usages(
                 .push(path.into_owned());
         }
 
-        let forwarded_by = r.reexport_symbol.as_ref().map(|name| SymbolKey {
-            file: caller_path.to_string(),
-            mod_path: r.in_mod_path.clone(),
-            symbol: name.clone(),
-        });
         match_rust_path(
             graph,
             by_name,
@@ -435,9 +479,14 @@ fn collect_rust_usages(
         let suffix = rest.join("::");
         for prefix in targets {
             let path = format!("{prefix}::{suffix}");
-            let Some((file, segments, _)) =
-                rust::resolve_rust_import_with_tail(index, caller_path, &path)
-            else {
+            let Some((file, segments, _)) = rust::resolve_rust_usage(
+                index,
+                caller_path,
+                &path,
+                Some(&mut |file, alias| {
+                    match_rust_symbol(graph, by_name, file, &[], alias, None);
+                }),
+            ) else {
                 continue;
             };
             let first_symbol = segments.len().saturating_sub(rest.len());

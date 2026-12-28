@@ -114,6 +114,22 @@ impl ProjectIndex {
         }
     }
 
+    // The unused-export scan only needs re-export entries for modules.
+    pub(crate) fn connect_rust_bindings<'a>(
+        &mut self,
+        imports: &HashMap<String, ModuleImports>,
+        public: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) {
+        let modules = module_imports(self, imports);
+        for (file, name) in public {
+            if let Some(target) = modules.get(file).and_then(|names| names.get(name)) {
+                self.reexports
+                    .insert((file.to_owned(), name.to_owned()), target.clone());
+            }
+        }
+        self.rust_module_paths.imports = modules;
+    }
+
     /// Build just the path and manifest information needed to resolve direct imports.
     pub(crate) fn from_paths<'a>(
         root: &Path,

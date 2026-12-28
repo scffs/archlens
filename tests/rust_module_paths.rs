@@ -817,3 +817,203 @@ use exports::Display;"#,
         ["Write"]
     );
 }
+
+fn unused_through_module(reader: &str) -> Vec<String> {
+    let dir = project(&[
+        (
+            "src/lib.rs",
+            r#"mod values;
+#[path="storage/mod.rs"] pub mod hidden;
+pub use hidden::data as exported;
+mod reader;"#,
+        ),
+        ("src/values.rs", "pub const LIVE:u8=7; pub const IDLE:u8=9;"),
+        ("src/storage/mod.rs", "pub mod data;"),
+        (
+            "src/storage/data.rs",
+            "pub use crate::values::{LIVE, IDLE};",
+        ),
+        ("src/exported.rs", "pub use crate::values::LIVE as DECOY;"),
+        ("src/reader.rs", reader),
+    ]);
+    find_unused_reexports(&AnalysisConfig::new(dir.path()))
+        .unwrap()
+        .unused
+        .into_iter()
+        .map(|item| item.symbol)
+        .collect()
+}
+
+#[test]
+fn accessing_a_reexported_module_marks_its_binding_and_only_the_selected_member() {
+    for source in [
+        "use crate::exported as public; pub fn read()->u8 {public::LIVE}",
+        "use super::exported::LIVE; pub fn read()->u8 {LIVE}",
+        "pub fn read()->u8 {crate::exported::LIVE}",
+    ] {
+        assert_eq!(unused_through_module(source), ["DECOY", "IDLE"], "{source}");
+    }
+    assert_eq!(
+        unused_through_module("use crate::exported::*; pub fn read()->u8 {LIVE}"),
+        ["DECOY"]
+    );
+}
+
+#[test]
+fn forwarding_a_member_does_not_make_a_dead_module_live() {
+    assert_eq!(
+        unused_through_module("pub use crate::exported::LIVE as Forward;"),
+        ["DECOY", "exported", "Forward", "IDLE", "LIVE"]
+    );
+    assert_eq!(
+        unused_through_module(
+            "pub use crate::exported::LIVE as Forward; pub fn read()->u8 {Forward}"
+        ),
+        ["DECOY", "IDLE"]
+    );
+}
+
+#[test]
+fn a_workspace_import_uses_the_exported_module_instead_of_a_namesake_file() {
+    let dir = project(&[
+        (
+            "library/Cargo.toml",
+            "[package]\nname=\"tools\"\nversion=\"0.1.0\"",
+        ),
+        (
+            "library/src/lib.rs",
+            "pub mod storage; mod model; pub use storage::records as api;",
+        ),
+        ("library/src/storage.rs", "pub mod records;"),
+        (
+            "library/src/storage/records.rs",
+            "pub use crate::model::{LIVE, IDLE};",
+        ),
+        (
+            "library/src/model.rs",
+            "pub const LIVE:u8=1; pub const IDLE:u8=2;",
+        ),
+        ("library/src/api.rs", "pub use crate::model::LIVE as DECOY;"),
+        (
+            "client/main.rs",
+            "use tools::api as public; fn main(){let _ = public::LIVE;}",
+        ),
+    ]);
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let unused: Vec<_> = find_unused_reexports(&config)
+        .unwrap()
+        .unused
+        .into_iter()
+        .map(|u| u.symbol)
+        .collect();
+    assert_eq!(unused, ["DECOY", "IDLE"]);
+    let graph = analyze(&config).unwrap();
+    let files = targets(&graph, "client/main.rs");
+    assert!(!files.contains(&"library/src/api.rs"), "{files:?}");
+    assert!(
+        files.contains(&"library/src/storage/records.rs"),
+        "{files:?}"
+    );
+}
+
+#[test]
+fn a_path_can_cross_several_exported_modules() {
+    let dir = project(&[
+        (
+            "src/lib.rs",
+            "pub mod root; pub mod inner; mod values; mod caller; pub use root::gateway as api;",
+        ),
+        ("src/root.rs", "pub mod gateway;"),
+        (
+            "src/root/gateway.rs",
+            "pub use crate::inner::data as store;",
+        ),
+        ("src/root/gateway/store.rs", "pub const LIVE:u8=42;"),
+        ("src/inner.rs", "pub mod data;"),
+        ("src/inner/data.rs", "pub use crate::values::{LIVE, IDLE};"),
+        ("src/values.rs", "pub const LIVE:u8=1; pub const IDLE:u8=2;"),
+        (
+            "src/caller.rs",
+            "pub fn get()->u8 {crate::api::store::LIVE}",
+        ),
+    ]);
+    let unused: Vec<_> = find_unused_reexports(&AnalysisConfig::new(dir.path()))
+        .unwrap()
+        .unused
+        .into_iter()
+        .map(|u| u.symbol)
+        .collect();
+    assert_eq!(unused, ["IDLE"]);
+}
+
+#[test]
+fn children_can_use_private_module_aliases_without_exporting_them_to_other_crates() {
+    let dir = project(&[
+        (
+            "library/Cargo.toml",
+            "[package]\nname=\"tools\"\nversion=\"0.1.0\"",
+        ),
+        (
+            "library/src/lib.rs",
+            "pub mod storage; mod model; mod reader;
+use storage::records as api;
+pub(crate) use storage::records as internal;
+fn local() { use storage::records as scoped; }",
+        ),
+        ("library/src/storage.rs", "pub mod records;"),
+        (
+            "library/src/storage/records.rs",
+            "pub use crate::model::{LIVE, BLOCK, PRIVATE, HIDDEN};",
+        ),
+        (
+            "library/src/model.rs",
+            "pub const LIVE:u8=1;pub const BLOCK:u8=2;pub const PRIVATE:u8=3;pub const HIDDEN:u8=4;",
+        ),
+        (
+            "library/src/reader.rs",
+            "use crate::api as public; pub fn read()->u8 {public::LIVE}
+use super::scoped::BLOCK;",
+        ),
+        (
+            "client/main.rs",
+            "use tools::api::PRIVATE; use tools::internal::HIDDEN;",
+        ),
+    ]);
+    let unused: Vec<_> = find_unused_reexports(&AnalysisConfig::new(dir.path()))
+        .unwrap()
+        .unused
+        .into_iter()
+        .map(|u| u.symbol)
+        .collect();
+    assert_eq!(unused, ["internal", "BLOCK", "HIDDEN", "PRIVATE"]);
+}
+
+#[test]
+fn a_file_alias_can_be_addressed_through_self_or_from_an_inline_child() {
+    let dir = project(&[
+        ("src/lib.rs", "pub mod storage; mod model; mod reader;"),
+        (
+            "src/reader.rs",
+            "use crate::storage::records as api;
+pub fn get()->u8 {self::api::A}
+mod child {use super::api::B;}",
+        ),
+        ("src/storage.rs", "pub mod records;"),
+        (
+            "src/storage/records.rs",
+            "pub use crate::model::{A, B, IDLE};",
+        ),
+        (
+            "src/model.rs",
+            "pub const A:u8=1;pub const B:u8=2;pub const IDLE:u8=3;",
+        ),
+    ]);
+    let unused: Vec<_> = find_unused_reexports(&AnalysisConfig::new(dir.path()))
+        .unwrap()
+        .unused
+        .into_iter()
+        .map(|u| u.symbol)
+        .collect();
+    assert_eq!(unused, ["IDLE"]);
+}
