@@ -305,12 +305,12 @@ fn connect_module_bindings(index: &mut ProjectIndex, callers: &[RustCaller]) {
             match r.scope {
                 BindingScope::Local => continue,
                 BindingScope::Public => public.push((caller.file.as_str(), name)),
-                BindingScope::File => {}
+                BindingScope::File | BindingScope::Restricted => {}
             }
             bindings
-                .entry(name.to_owned())
+                .entry(Box::<str>::from(name))
                 .and_modify(|previous| *previous = None)
-                .or_insert_with(|| Some(r.specifier.clone()));
+                .or_insert_with(|| Some(r.specifier.as_str().into()));
         }
         if !bindings.is_empty() {
             imports.insert(caller.file.clone(), bindings);

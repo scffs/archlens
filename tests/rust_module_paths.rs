@@ -1017,3 +1017,30 @@ mod child {use super::api::B;}",
         .collect();
     assert_eq!(unused, ["IDLE"]);
 }
+
+#[test]
+fn sibling_modules_can_reach_members_of_restricted_reexports() {
+    for visibility in ["pub(crate)", "pub(super)", "pub(in crate)"] {
+        let facade = format!("{visibility} use crate::storage as api;");
+        let dir = project(&[
+            (
+                "src/lib.rs",
+                "mod model; mod storage; mod facade; mod reader;",
+            ),
+            ("src/facade.rs", &facade),
+            ("src/storage.rs", "pub use crate::model::{LIVE, IDLE};"),
+            ("src/model.rs", "pub const LIVE:u8=1; pub const IDLE:u8=2;"),
+            (
+                "src/reader.rs",
+                "use crate::facade::api as data; pub fn read()->u8 {data::LIVE}",
+            ),
+        ]);
+        let unused: Vec<_> = find_unused_reexports(&AnalysisConfig::new(dir.path()))
+            .unwrap()
+            .unused
+            .into_iter()
+            .map(|item| item.symbol)
+            .collect();
+        assert_eq!(unused, ["IDLE"], "{visibility}");
+    }
+}

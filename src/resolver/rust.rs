@@ -54,6 +54,7 @@ pub(crate) fn symbols_from_tree(
     if let Some(tree) = tree {
         let root = tree.root_node();
         walk_resolution_symbols(root, file, source, imports, &mut out);
+        out.imports = local_module_imports(out.imports, imports);
         let local: HashSet<_> = imports
             .iter()
             .filter_map(|raw| raw.specifier.strip_prefix("self::"))
@@ -65,6 +66,29 @@ pub(crate) fn symbols_from_tree(
         }
     }
     out
+}
+
+// Only declared children and other imports can be bare prefixes of
+// local module paths. Avoid retaining external paths in every parsed file.
+fn local_module_imports(mut bindings: ModuleImports, imports: &[RawImport]) -> ModuleImports {
+    let mut roots = HashSet::from(["crate", "self", "super"]);
+    for raw in imports {
+        if let Some(name) = raw.specifier.strip_prefix("mod::") {
+            roots.insert(name.split('/').next().unwrap_or(name));
+        } else if let Some(prefix) = raw.specifier.split("::").next()
+            && bindings.contains_key(prefix)
+        {
+            roots.insert(prefix);
+        }
+    }
+    bindings.retain(|_, path| {
+        path.as_deref().is_none_or(|value| {
+            let prefix = value.split_once("::").map_or(value, |(first, _)| first);
+            roots.contains(prefix)
+        })
+    });
+    bindings.shrink_to_fit();
+    bindings
 }
 
 fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
@@ -172,9 +196,9 @@ fn collect_use_bindings(
             // Avoid guessing which one the compiler enables.
             if !matches!(name, "*" | "_") {
                 out.imports
-                    .entry(name.to_string())
+                    .entry(name.into())
                     .and_modify(|previous| *previous = None)
-                    .or_insert_with(|| Some(specifier.clone()));
+                    .or_insert_with(|| Some(specifier.as_str().into()));
             }
             if !public || alias.is_none() {
                 return;
@@ -480,7 +504,12 @@ fn imported_module<'a>(
     lookup: ModuleLookup,
 ) -> Option<RustPathMatch<'a>> {
     let (name, rest) = segments.split_first()?;
-    let target = index.rust_module_paths.imports.get(owner)?.get(*name)?;
+    let target = index
+        .rust_module_paths
+        .imports
+        .get(owner)?
+        .get(*name)?
+        .as_ref();
     if matches!(lookup, ModuleLookup::Binding) {
         return Some(RustPathMatch::DirectFile {
             file: owner.to_owned(),
