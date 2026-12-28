@@ -246,8 +246,8 @@ fn resolve_rust_import_with_tail_handles_empty_self_super_bin_and_integration_ro
         Some(("src/feature.rs".into(), vec!["Feature".into()], false))
     );
 
-    // Integration test crate root: `tests/suite/sub.rs` resolves `crate::` to `tests/suite/main.rs`,
-    // whereas `tests/flat.rs` and `tests/no_main/sub.rs` do not have a test `main.rs` root.
+    // Both Cargo layouts start their own crates. A helper with no test root
+    // still uses the enclosing package.
     assert_eq!(
         resolve_rust_import_with_tail(&index, "tests/suite/sub.rs", "crate::SuiteRoot"),
         Some((
@@ -257,12 +257,105 @@ fn resolve_rust_import_with_tail_handles_empty_self_super_bin_and_integration_ro
         ))
     );
     assert_eq!(
-        resolve_rust_import_with_tail(&index, "tests/flat.rs", "crate::feature::Feature"),
+        resolve_rust_import_with_tail(&index, "tests/flat.rs", "crate::Flat"),
+        Some(("tests/flat.rs".into(), vec!["Flat".into()], false))
+    );
+    assert_eq!(
+        resolve_rust_import_with_tail(&index, "tests/flat.rs", "bin_app::feature::Feature"),
         Some(("src/feature.rs".into(), vec!["Feature".into()], false))
     );
     assert_eq!(
         resolve_rust_import_with_tail(&index, "tests/no_main/sub.rs", "crate::feature::Feature"),
         Some(("src/feature.rs".into(), vec!["Feature".into()], false))
+    );
+}
+
+#[test]
+fn flat_integration_tests_resolve_sibling_modules_from_the_test_crate() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fixture(
+        temp.path(),
+        &[
+            (
+                "pkg/Cargo.toml",
+                "[package]\nname = 'demo'\nversion = '0.1.0'\nedition = '2024'",
+            ),
+            ("pkg/src/lib.rs", "pub mod support;"),
+            ("pkg/src/support.rs", "pub struct FromLibrary;"),
+            (
+                "pkg/tests/case.rs",
+                "mod support;\nuse support::A;\nuse self::support::B;\nuse crate::support::C;\nmod case { mod probe; }",
+            ),
+            (
+                "pkg/tests/support/mod.rs",
+                "pub struct A; pub struct B; pub struct C;",
+            ),
+            ("pkg/tests/case/probe.rs", "use crate::support::A;"),
+            ("pkg/tests/case/support.rs", "pub struct Decoy;"),
+        ],
+    );
+    let mut config = AnalysisConfig::new(temp.path());
+    config.git.enabled = false;
+    config.include_tests = true;
+    config.include_mod_decls = true;
+    let report = analyze(&config).unwrap();
+    let edges: Vec<_> = report
+        .file_graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from.starts_with("pkg/tests/"))
+        .map(|edge| (edge.from.as_str(), edge.to.as_str(), edge.lines.as_slice()))
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            ("pkg/tests/case.rs", "pkg/tests/case/probe.rs", &[5][..]),
+            (
+                "pkg/tests/case.rs",
+                "pkg/tests/support/mod.rs",
+                &[1, 2, 3, 4]
+            ),
+            ("pkg/tests/case/probe.rs", "pkg/tests/support/mod.rs", &[1]),
+        ]
+    );
+}
+
+#[test]
+fn another_test_binary_is_not_an_imported_library_module() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fixture(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = 'demo'\nversion = '0.1.0'\nedition = '2024'",
+            ),
+            ("src/lib.rs", "pub mod profiles; mod tests { mod unit; }"),
+            ("src/profiles.rs", "pub struct Profile;"),
+            ("src/tests/unit.rs", "use crate::profiles::Profile;"),
+            ("tests/profiles.rs", "pub struct Other;"),
+            (
+                "tests/engine.rs",
+                "use demo::profiles;\nuse profiles::Profile;",
+            ),
+        ],
+    );
+    let mut config = AnalysisConfig::new(temp.path());
+    config.git.enabled = false;
+    config.include_tests = true;
+    let report = analyze(&config).unwrap();
+    let edges: Vec<_> = report
+        .file_graph
+        .edges
+        .iter()
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            ("src/tests/unit.rs", "src/profiles.rs"),
+            ("tests/engine.rs", "src/profiles.rs"),
+        ]
     );
 }
 
