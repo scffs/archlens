@@ -1,6 +1,22 @@
-use std::{borrow::Cow, cell::OnceCell, collections::HashSet};
+use std::{borrow::Cow, cell::OnceCell, collections::HashSet, path::Path};
 
 use tree_sitter::{Node, TreeCursor};
+
+use crate::paths::parent_dir;
+
+/// Directory containing child modules of `file_path`:
+/// - `a/b/lib.rs`, `a/b/main.rs`, `a/b/mod.rs` -> `a/b`
+/// - `a/b/foo.rs` -> `a/b/foo` (Rust 2018 submodule directory convention)
+pub fn current_module_dir(file_path: &str) -> String {
+    let file_name = file_path.rsplit('/').next().unwrap_or(file_path);
+    if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
+        parent_dir(file_path)
+    } else if let Some(stem) = file_path.strip_suffix(".rs") {
+        stem.to_string()
+    } else {
+        parent_dir(file_path)
+    }
+}
 
 fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     source.get(node.byte_range()).unwrap_or("")
@@ -11,6 +27,7 @@ struct Module<'tree> {
     cursor: TreeCursor<'tree>,
     test_only: bool,
     next_is_test: bool,
+    path_value: Option<Node<'tree>>,
     children: OnceCell<HashSet<String>>,
 }
 
@@ -21,11 +38,13 @@ impl<'tree> Module<'tree> {
             cursor: body.walk(),
             test_only,
             next_is_test: false,
+            path_value: None,
             children: OnceCell::new(),
         }
     }
 
     fn next_item(&mut self, source: &str) -> Option<(Node<'tree>, bool)> {
+        self.path_value = None;
         loop {
             let advanced = if self.cursor.node() == self.body {
                 self.cursor.goto_first_child()
@@ -37,7 +56,16 @@ impl<'tree> Module<'tree> {
             }
             let child = self.cursor.node();
             match child.kind() {
-                "attribute_item" => self.next_is_test |= is_cfg_test_attr(child, source),
+                "attribute_item" => {
+                    self.next_is_test |= is_cfg_test_attr(child, source);
+                    if let Some(attr) = child.named_child(0)
+                        && let Some(value) = attr.child_by_field_name("value")
+                        && let Some(name) = attr.named_child(0)
+                        && node_text(name, source) == "path"
+                    {
+                        self.path_value = Some(value);
+                    }
+                }
                 "inner_attribute_item" => self.test_only |= is_cfg_test_attr(child, source),
                 "line_comment" | "block_comment" | "{" | "}" => {}
                 _ => {
@@ -87,6 +115,41 @@ impl Item<'_, '_> {
         if let Cow::Owned(path) = file_relative_path(self.path, specifier) {
             *specifier = path;
         }
+    }
+
+    /// Prefer the literal source location over the conventional module stem.
+    pub fn test_path(&self, file: &str, source: &str) -> Option<String> {
+        let Some(value) = self.scope.path_value else {
+            return self.external_path(source);
+        };
+        let content = value.named_child(0)?;
+        if content.kind() != "string_content" || value.named_child_count() != 1 {
+            return None;
+        }
+        let literal = node_text(content, source);
+        if literal.starts_with('/') || !Path::new(literal).extension()?.eq_ignore_ascii_case("rs") {
+            return None;
+        }
+
+        // At file scope rustc starts beside the declaring file. Inside an
+        // inline module it starts in that module's child directory.
+        let base = if self.path.is_empty() {
+            parent_dir(file)
+        } else {
+            current_module_dir(file)
+        };
+        let mut parts: Vec<_> = base.split('/').filter(|part| !part.is_empty()).collect();
+        parts.extend(self.path.iter().map(String::as_str));
+        for part in literal.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                _ => parts.push(part),
+            }
+        }
+        Some(parts.join("/"))
     }
 
     /// File stem relative to the containing Rust file's module directory.

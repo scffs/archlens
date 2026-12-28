@@ -167,7 +167,7 @@ fn walk_rust_items(
 ) {
     if item.node.kind() == "mod_item" {
         if item.test_only
-            && let Some(name) = item.external_path(source)
+            && let Some(name) = item.test_path(rel_path, source)
         {
             out.test_modules.push(name);
         }
