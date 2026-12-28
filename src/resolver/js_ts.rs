@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::paths::{join_posix, normalize_rel_path};
 use crate::resolver::index::{
-    JsPackageInfo, PackageManifest, ProjectIndex, ResolveOutcome, TsConfigInfo,
+    JsPackageExport, JsPackageInfo, PackageManifest, ProjectIndex, TsConfigInfo,
 };
 
 /// Load a package and its root entry candidates. Use [`ProjectIndex::build`] to
@@ -40,12 +40,13 @@ pub(super) fn index_package_json(index: &mut ProjectIndex, path: &Path, dir: &st
             }
             let mut targets = Vec::new();
             collect_export_entries(value, &mut targets);
-            let specifier = format!("{}/{subpath}", package.name);
-            let resolution = targets
-                .iter()
-                .find_map(|target| imports::resolve_export_target(index, dir, target))
-                .unwrap_or_else(|| ResolveOutcome::Unresolved(specifier.clone()));
-            index.js_package_exports.insert(specifier, resolution);
+            let entry = JsPackageExport {
+                targets,
+                ..JsPackageExport::default()
+            };
+            index
+                .js_package_exports
+                .insert(format!("{}/{subpath}", package.name), entry);
         }
     }
     index.packages.push(manifest);

@@ -232,3 +232,36 @@ fn a_manually_loaded_manifest_preserves_the_public_package_entry() {
         ResolveOutcome::Internal("lib/api.ts".into())
     );
 }
+
+#[test]
+fn repeated_package_imports_respect_each_callers_tsconfig() {
+    let dir = workspace(&[
+        (
+            "lib/package.json",
+            r#"{"name":"@demo/lib","exports":{"./id":"./src/identity.ts"}}"#,
+        ),
+        ("lib/src/identity.ts", "export const id = 'shared'"),
+        ("app.ts", "import { id } from '@demo/lib/id'"),
+        ("sub/app.ts", "import { id } from '@demo/lib/id'"),
+        (
+            "sub/tsconfig.json",
+            r#"{"compilerOptions":{"paths":{"@demo/lib/id":["./local.ts"]}}}"#,
+        ),
+        ("sub/local.ts", "export const id = 'local'"),
+        ("worker.ts", "import { id } from '@demo/lib/id'"),
+    ]);
+    let graph = analyze(&workspace_config(&dir)).unwrap().file_graph;
+    let targets: Vec<_> = graph
+        .edges
+        .iter()
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            ("app.ts", "lib/src/identity.ts"),
+            ("sub/app.ts", "sub/local.ts"),
+            ("worker.ts", "lib/src/identity.ts"),
+        ]
+    );
+}

@@ -115,11 +115,20 @@ pub fn resolve_js_ts_import_with_aliases(
     }
 
     // Resolve monorepo workspace package imports (`@scope/pkg` or `@scope/pkg/subpath`)
-    if let Some(resolution) = index.js_package_exports.get(clean) {
-        return resolution.clone();
-    }
     let pkg_name = extract_npm_package_name(clean);
     if let Some(pkg) = index.js_packages.get(pkg_name) {
+        if let Some(entry) = index.js_package_exports.get(clean) {
+            return entry
+                .resolved
+                .get_or_init(|| {
+                    entry
+                        .targets
+                        .iter()
+                        .find_map(|target| resolve_export_target(index, &pkg.dir, target))
+                        .unwrap_or_else(|| ResolveOutcome::Unresolved(clean.to_string()))
+                })
+                .clone();
+        }
         if let Some(subpath) = clean
             .strip_prefix(pkg_name)
             .and_then(|tail| tail.strip_prefix('/'))
@@ -144,11 +153,7 @@ pub fn resolve_js_ts_import_with_aliases(
     ResolveOutcome::External(pkg_name.to_string())
 }
 
-pub(super) fn resolve_export_target(
-    index: &ProjectIndex,
-    dir: &str,
-    target: &str,
-) -> Option<ResolveOutcome> {
+fn resolve_export_target(index: &ProjectIndex, dir: &str, target: &str) -> Option<ResolveOutcome> {
     let path = target.strip_prefix("./")?;
     if path
         .split('/')
