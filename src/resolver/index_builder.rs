@@ -40,10 +40,15 @@ impl ProjectIndex {
                 // Files supplied directly or by custom parsers have no saved Rust syntax facts.
                 let mut extra = rust_symbols.remove(&pf.path).unwrap_or_else(|| {
                     std::fs::read_to_string(root.join(&pf.path)).map_or_default(|source| {
-                        extract_rust_resolution_symbols(&source, &pf.raw_imports)
+                        extract_rust_resolution_symbols(&pf.path, &source, &pf.raw_imports)
                     })
                 });
                 decl_set.extend(extra.extra_decls);
+                if !extra.module_paths.is_empty() {
+                    index
+                        .rust_module_paths
+                        .register(&pf.path, extra.module_paths);
+                }
                 if rust::flat_test_dir(&index, &pf.path).is_some() {
                     for raw in &pf.raw_imports {
                         if let Some(name) = raw.specifier.strip_prefix("mod::") {
@@ -70,10 +75,40 @@ impl ProjectIndex {
             index.file_decls.insert(pf.path.clone(), decl_set);
             index.abstract_decls.insert(pf.path.clone(), abs_set);
         }
+        index.connect_rust_modules(
+            parsed_files
+                .clone()
+                .filter(|pf| pf.language == Language::Rust)
+                .flat_map(|pf| {
+                    pf.raw_imports.iter().filter_map(|raw| {
+                        raw.specifier
+                            .strip_prefix("mod::")
+                            .map(|name| (pf.path.as_str(), name))
+                    })
+                }),
+        );
         // Populate re-export index for Rust (`pub use`) and TS/JS (`export ... from`).
         index.build_reexport_table(parsed_files, resolver_for, &rust_aliased_reexports);
 
         index
+    }
+
+    pub(crate) fn connect_rust_modules<'a>(
+        &mut self,
+        declarations: impl Iterator<Item = (&'a str, &'a str)>,
+    ) {
+        if self.rust_module_paths.children.is_empty() {
+            return;
+        }
+        // A conventional child can lead to a redirected file or be declared
+        // inside one. Only declared children can shadow a symbol at that site.
+        for (file, name) in declarations {
+            if self.rust_module_paths.declared(file, name).is_none()
+                && let ResolveOutcome::Internal(path) = rust::resolve_mod_decl(self, file, name)
+            {
+                self.rust_module_paths.link(file, name, path);
+            }
+        }
     }
 
     /// Build just the path and manifest information needed to resolve direct imports.

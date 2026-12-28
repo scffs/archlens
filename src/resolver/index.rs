@@ -104,6 +104,8 @@ pub struct ProjectIndex {
     pub file_decls: HashMap<String, HashSet<String>>,
     /// File-local Rust names and the inline modules that own exports.
     pub rust_local_bindings: HashMap<String, HashSet<String>>,
+    /// Rust modules whose physical location is specified by a path attribute.
+    pub rust_module_paths: super::module_paths::RustModulePaths,
     /// Abstract symbol names (traits, interfaces, protocols) declared in each file.
     pub abstract_decls: HashMap<String, HashSet<String>>,
     /// Direct re-exports keyed by module and name. An inline Rust module
