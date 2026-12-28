@@ -331,7 +331,7 @@ fn resolve_rust_path_core<'a>(
             RustPathMatch::UnresolvedLocal
         }
         "self" => {
-            let mod_dir = current_module_dir(from_file);
+            let mod_dir = module_dir(index, from_file);
             if let Some((file, tail)) =
                 resolve_module_segments_with_tail(index, &mod_dir, &segments[1..])
             {
@@ -350,7 +350,7 @@ fn resolve_rust_path_core<'a>(
             while ups < segments.len() && segments[ups] == "super" {
                 ups += 1;
             }
-            let mut base = current_module_dir(from_file);
+            let mut base = module_dir(index, from_file);
             for _ in 0..ups {
                 base = parent_dir(&base);
             }
@@ -391,16 +391,21 @@ fn resolve_rust_path_core<'a>(
             }
             // Local child module path without `self::`/`crate::` prefix (common in `main.rs` / `lib.rs`,
             // e.g. `controllers::setup::openapi()` or `telemetry::init(...)`).
-            let mod_dir = current_module_dir(from_file);
+            let local = index
+                .rust_local_bindings
+                .get(from_file)
+                .is_some_and(|names| names.contains(first));
+            let mod_dir = match flat_test_dir(index, from_file) {
+                // Other files directly under tests/ are independent binaries.
+                Some(_) if !local => return RustPathMatch::External(first),
+                Some(dir) => dir.to_owned(),
+                None => current_module_dir(from_file),
+            };
             if let Some((file, tail)) = resolve_module_segments_with_tail(index, &mod_dir, segments)
             {
                 return RustPathMatch::Module { file, tail };
             }
-            if index
-                .rust_local_bindings
-                .get(from_file)
-                .is_some_and(|names| names.contains(first))
-            {
+            if local {
                 return RustPathMatch::SelfFile {
                     file: from_file.to_owned(),
                     tail: segments,
@@ -562,18 +567,46 @@ pub(super) fn forwarded_name(
     scoped_name(index, target, tail)
 }
 
-fn integration_test_crate_root(index: &ProjectIndex, from_file: &str) -> Option<(String, String)> {
-    let parts: Vec<&str> = from_file.split('/').collect();
-    for (i, &seg) in parts.iter().enumerate() {
-        if seg == "tests" && i + 2 < parts.len() {
-            let test_dir = parts[..=i + 1].join("/");
-            let main_rs = join_posix(&test_dir, "main.rs");
-            if index.known_files.contains(&main_rs) {
-                return Some((test_dir, main_rs));
-            }
-        }
+fn integration_test_path<'a>(index: &ProjectIndex, file: &'a str) -> Option<(&'a str, &'a str)> {
+    let (package, relative) = match file.strip_prefix("tests/") {
+        Some(path) => ("", path),
+        None => file.split_once("/tests/")?,
+    };
+    if index
+        .enclosing_rust_crate(file)
+        .is_some_and(|krate| krate.dir != package)
+    {
+        return None;
     }
-    None
+    Some((file.strip_suffix(relative)?.strip_suffix('/')?, relative))
+}
+
+pub(super) fn flat_test_dir<'a>(index: &ProjectIndex, file: &'a str) -> Option<&'a str> {
+    let (dir, relative) = integration_test_path(index, file)?;
+    (!relative.contains('/')).then_some(dir)
+}
+
+// Cargo treats tests/name.rs as a crate root, so its children are siblings
+// of the entry file, just as they are for tests/name/main.rs.
+fn module_dir(index: &ProjectIndex, file: &str) -> String {
+    flat_test_dir(index, file).map_or_else(|| current_module_dir(file), str::to_owned)
+}
+
+fn integration_test_crate_root(index: &ProjectIndex, from_file: &str) -> Option<(String, String)> {
+    let (dir, relative) = integration_test_path(index, from_file)?;
+    let Some((suite, _)) = relative.split_once('/') else {
+        return Some((dir.to_owned(), from_file.to_owned()));
+    };
+    let suite_dir = join_posix(dir, suite);
+    let main = join_posix(&suite_dir, "main.rs");
+    if index.known_files.contains(&main) {
+        return Some((suite_dir, main));
+    }
+    let flat = format!("{suite_dir}.rs");
+    index
+        .known_files
+        .contains(&flat)
+        .then(|| (dir.to_owned(), flat))
 }
 
 fn resolve_reexport_symbol<'a>(
@@ -612,7 +645,7 @@ fn resolve_reexport_symbol<'a>(
 }
 
 fn resolve_mod_decl(index: &ProjectIndex, from_file: &str, mod_name: &str) -> ResolveOutcome {
-    let mod_dir = current_module_dir(from_file);
+    let mod_dir = module_dir(index, from_file);
     let primary_candidates = [
         join_posix(&mod_dir, &format!("{mod_name}.rs")),
         join_posix(&mod_dir, &format!("{mod_name}/mod.rs")),

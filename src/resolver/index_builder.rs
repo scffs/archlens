@@ -38,12 +38,20 @@ impl ProjectIndex {
                 pf.declarations.iter().map(|d| d.name.clone()).collect();
             if pf.language == Language::Rust {
                 // Files supplied directly or by custom parsers have no saved Rust syntax facts.
-                let extra = rust_symbols.remove(&pf.path).unwrap_or_else(|| {
+                let mut extra = rust_symbols.remove(&pf.path).unwrap_or_else(|| {
                     std::fs::read_to_string(root.join(&pf.path)).map_or_default(|source| {
                         extract_rust_resolution_symbols(&source, &pf.raw_imports)
                     })
                 });
                 decl_set.extend(extra.extra_decls);
+                if rust::flat_test_dir(&index, &pf.path).is_some() {
+                    for raw in &pf.raw_imports {
+                        if let Some(name) = raw.specifier.strip_prefix("mod::") {
+                            let child = name.split('/').next().unwrap_or(name);
+                            extra.local_bindings.insert(child.to_owned());
+                        }
+                    }
+                }
                 if !extra.local_bindings.is_empty() {
                     index
                         .rust_local_bindings
