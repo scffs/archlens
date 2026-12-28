@@ -79,7 +79,7 @@ pub(crate) fn scan_repository_with(
             continue;
         }
 
-        if !config.include_tests && is_test_path(&rel_path) {
+        if !config.include_tests && is_test_path(&rel_path, language) {
             continue;
         }
 
@@ -158,7 +158,7 @@ pub(crate) fn process_sources<T: Send>(
 }
 
 /// Heuristic check for dedicated test files and test directories across supported languages.
-fn is_test_path(rel_path: &str) -> bool {
+fn is_test_path(rel_path: &str, language: Language) -> bool {
     let (dir, file_name) = match rel_path.rsplit_once('/') {
         Some((dir, file_name)) => (Some(dir), file_name),
         None => (None, rel_path),
@@ -170,7 +170,7 @@ fn is_test_path(rel_path: &str) -> bool {
         return true;
     }
 
-    is_test_file_name(file_name)
+    is_test_file_name(file_name, language)
 }
 
 fn is_test_dir_segment(seg: &str) -> bool {
@@ -189,30 +189,23 @@ fn is_test_dir_segment(seg: &str) -> bool {
     .any(|&candidate| seg.eq_ignore_ascii_case(candidate))
 }
 
-fn is_test_file_name(file_name: &str) -> bool {
+fn is_test_file_name(file_name: &str, language: Language) -> bool {
     const EXACT: &[&str] = &[
         "tests.rs",
         "test_support.rs",
         "test_utils.rs",
         "conftest.py",
     ];
-    const SUFFIXES: &[&str] = &[
-        "_tests.rs",
-        "_test.rs",
-        ".test.ts",
-        ".test.tsx",
-        ".test.js",
-        ".test.jsx",
-        ".spec.ts",
-        ".spec.tsx",
-        ".spec.js",
-        ".spec.jsx",
-        ".stories.ts",
-        ".stories.tsx",
-        ".stories.js",
-        "_test.go",
-        "_test.py",
-    ];
+    const SUFFIXES: &[&str] = &["_tests.rs", "_test.rs", "_test.go", "_test.py"];
+
+    if matches!(language, Language::JavaScript | Language::TypeScript)
+        && let Some((stem, _)) = file_name.rsplit_once('.')
+        && [".test", ".spec", ".stories"]
+            .iter()
+            .any(|suffix| ends_with_ignore_ascii_case(stem, suffix))
+    {
+        return true;
+    }
 
     EXACT
         .iter()

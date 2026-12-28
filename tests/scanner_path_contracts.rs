@@ -22,19 +22,38 @@ fn scanner_excludes_test_paths_only_in_the_default_scan() {
         "src/widget.test.tsx",
         "src/widget.test.js",
         "src/widget.test.jsx",
+        "src/widget.test.mjs",
+        "src/widget.test.cjs",
+        "src/widget.test.mts",
+        "src/widget.test.cts",
         "src/widget.spec.ts",
         "src/widget.spec.tsx",
         "src/widget.spec.js",
         "src/widget.spec.jsx",
+        "src/widget.SPEC.MJS",
+        "src/widget.spec.cjs",
+        "src/widget.spec.mts",
+        "src/widget.spec.cts",
         "src/widget.stories.ts",
         "src/widget.stories.tsx",
         "src/widget.stories.js",
+        "src/widget.stories.jsx",
+        "src/widget.stories.mjs",
+        "src/widget.stories.cts",
         "src/module_test.go",
         "src/module_test.py",
         "src/test_module.py",
         "src/conftest.py",
     ];
-    let production_paths = ["src/contests.rs", "src/testimony.ts", "src/spec.ts"];
+    let production_paths = [
+        "src/contests.rs",
+        "src/testimony.ts",
+        "src/spec.ts",
+        "src/test.mjs",
+        "src/contest.cjs",
+        "src/widget.test.helper.mts",
+        "src/widget.spec.rs",
+    ];
     let all_paths = test_paths.into_iter().chain(production_paths);
     for path in all_paths.clone() {
         let file = root.join(path);
