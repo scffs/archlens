@@ -4,6 +4,7 @@ use std::path::Path;
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::domain::model::{ImportKind, RawImport};
+pub use crate::inline_modules::current_module_dir;
 use crate::paths::{join_posix, parent_dir, path_is_under};
 use crate::resolver::index::{PackageManifest, ProjectIndex, ResolveOutcome, RustCrateInfo};
 
@@ -227,12 +228,16 @@ pub fn load_cargo_manifest<S: std::hash::BuildHasher>(
     Some((manifest, crate_info))
 }
 
-/// Collect all known file paths belonging to a `#[cfg(test)] mod <mod_name>;` subtree.
+/// Match a test-only module stem or the root-relative file from a literal `#[path]`.
 pub fn collect_cfg_test_mod_files<S: std::hash::BuildHasher>(
     known_files: &HashSet<String, S>,
     from_file: &str,
     mod_name: &str,
 ) -> Vec<String> {
+    // A literal #[path] names exactly one file. Its neighbors may be production modules.
+    if Path::new(mod_name).extension().is_some() {
+        return known_files.get(mod_name).cloned().into_iter().collect();
+    }
     let mut matched = Vec::new();
     let bases = [current_module_dir(from_file), parent_dir(from_file)];
 
@@ -667,20 +672,6 @@ fn resolve_mod_decl(index: &ProjectIndex, from_file: &str, mod_name: &str) -> Re
     }
 
     ResolveOutcome::Unresolved(format!("mod {mod_name}"))
-}
-
-/// Directory containing child modules of `file_path`:
-/// - `a/b/lib.rs`, `a/b/main.rs`, `a/b/mod.rs` -> `a/b`
-/// - `a/b/foo.rs` -> `a/b/foo` (Rust 2018 submodule directory convention)
-pub fn current_module_dir(file_path: &str) -> String {
-    let file_name = file_path.rsplit('/').next().unwrap_or(file_path);
-    if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
-        parent_dir(file_path)
-    } else if let Some(stem) = file_path.strip_suffix(".rs") {
-        stem.to_string()
-    } else {
-        parent_dir(file_path)
-    }
 }
 
 fn crate_src_dir_for(index: &ProjectIndex, from_file: &str) -> String {

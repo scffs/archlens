@@ -131,7 +131,7 @@ pub struct ParsedFile {
     #[serde(default)]
     pub declarations: Vec<SymbolDecl>,
     pub raw_imports: Vec<RawImport>,
-    /// External Rust submodule names declared under `#[cfg(test)] mod <name>;`.
+    /// Test-only Rust module stems, or root-relative `.rs` files selected by `#[path]`.
     #[serde(default)]
     pub cfg_test_mods: Vec<String>,
     /// Trait or interface names implemented inside this file `(name, line)`.

@@ -43,7 +43,7 @@ impl RustParser {
 
         let tree = parse_tree(&tree_sitter_rust::LANGUAGE.into(), "rust", source)?;
         if let Some(tree) = &tree {
-            walk_items(tree.root_node(), source, &mut state);
+            walk_items(tree.root_node(), rel_path, source, &mut state);
         }
 
         let symbols = SymbolCounts::from_declarations(&state.declarations);
@@ -62,23 +62,21 @@ impl RustParser {
     }
 }
 
-fn walk_items(container: Node<'_>, source: &str, state: &mut RustWalkState) {
+fn walk_items(container: Node<'_>, rel_path: &str, source: &str, state: &mut RustWalkState) {
     let include_tests = state.include_tests;
     let visit = |item: &inline_modules::Item<'_, '_>| {
         let child = item.node;
         let kind = child.kind();
         if kind == "mod_item" {
-            if let Some(name) = item.external_path(source) {
-                if item.test_only && !include_tests {
-                    state.cfg_test_mods.push(name);
-                } else {
-                    state.imports.push(RawImport {
-                        specifier: format!("mod::{name}"),
-                        kind: ImportKind::ModuleDecl,
-                        line: child.start_position().row + 1,
-                        symbols: Vec::new(),
-                    });
-                }
+            if item.test_only && !include_tests {
+                state.cfg_test_mods.extend(item.test_path(rel_path, source));
+            } else if let Some(name) = item.external_path(source) {
+                state.imports.push(RawImport {
+                    specifier: format!("mod::{name}"),
+                    kind: ImportKind::ModuleDecl,
+                    line: child.start_position().row + 1,
+                    symbols: Vec::new(),
+                });
             }
             return;
         }
