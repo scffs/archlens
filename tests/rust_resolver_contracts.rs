@@ -1214,3 +1214,87 @@ fn rust_inline_reexports_forward_a_wildcard_from_the_same_file() {
         .collect();
     assert_eq!(targets, ["src/store.rs"]);
 }
+
+#[test]
+fn explicit_module_aliases_preserve_qualified_calls_regardless_of_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        ("src/lib.rs", "pub mod api; pub mod model; pub mod client;"),
+        ("src/api.rs", "pub use crate::model::{LIVE, TEST};"),
+        ("src/model.rs", "pub const LIVE:u8=1;pub const TEST:u8=2;"),
+        (
+            "src/client.rs",
+            "pub fn first() -> u8 { Portal::LIVE }
+use crate::api as Portal;
+use crate::api as хранилище;
+pub fn second() -> u8 { хранилище::LIVE }
+#[cfg(test)] pub fn helper() -> u8 { Portal::TEST }
+use std::collections::BTreeMap as Map;
+pub fn map() -> Map<u8,u8> { Map::new() }
+mod child { pub struct Portal; impl Portal { pub const LIVE:u8=8; } pub fn read()->u8 {Portal::LIVE} }",
+        ),
+        ("src/client/Map.rs", "pub fn new() {}"),
+    ];
+    write_fixture(dir.path(), &files);
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    for include_tests in [false, true] {
+        config.include_tests = include_tests;
+        let parsed: Vec<_> = files
+            .iter()
+            .map(|(path, src)| parse_source(path, src, Language::Rust, include_tests).unwrap())
+            .collect();
+        for graph in [
+            analyze(&config).unwrap().file_graph,
+            resolve_file_graph(dir.path(), &parsed, false, include_tests),
+        ] {
+            let client = graph
+                .files
+                .iter()
+                .find(|f| f.path == "src/client.rs")
+                .unwrap();
+            assert_eq!(client.unresolved_imports, [] as [String; 0]);
+            assert_eq!(client.external_imports, ["std"]);
+            let mut edges: Vec<_> = graph
+                .edges
+                .iter()
+                .filter(|e| e.from == "src/client.rs")
+                .map(|e| (e.to.as_str(), e.lines.clone()))
+                .collect();
+            edges.sort_unstable();
+            let lines = if include_tests {
+                vec![1, 4, 5]
+            } else {
+                vec![1, 4]
+            };
+            assert_eq!(edges, [("src/api.rs", vec![2, 3]), ("src/model.rs", lines)]);
+        }
+    }
+}
+
+#[test]
+fn an_explicit_module_alias_preserves_the_reexport_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(
+        dir.path(),
+        &[
+            ("src/lib.rs", "pub mod api; pub mod model; pub mod facade;"),
+            ("src/api.rs", "pub use crate::model::ID;"),
+            ("src/model.rs", "pub const ID:u8=1;"),
+            (
+                "src/facade.rs",
+                "use crate::api as Store;\npub use Store::ID;",
+            ),
+        ],
+    );
+    let mut config = AnalysisConfig::new(dir.path());
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    let edge = report
+        .file_graph
+        .edges
+        .iter()
+        .find(|e| e.from == "src/facade.rs" && e.to == "src/model.rs")
+        .unwrap();
+    assert_eq!(edge.kind, ImportKind::ReExport);
+}

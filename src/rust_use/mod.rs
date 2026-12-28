@@ -1,5 +1,7 @@
 use tree_sitter::Node;
 
+use crate::domain::model::{ImportKind, RawImport};
+
 /// Visit each import in source order. Sibling groups share the prefix up
 /// to their saved depth, so nesting never copies an entire prefix.
 pub(crate) fn for_each_use(
@@ -96,4 +98,81 @@ pub(crate) fn collect_path_segments(node: Node<'_>, source: &str, out: &mut Vec<
         current = prefix;
     }
     out[start..].reverse();
+}
+
+pub(crate) fn is_rust_path_candidate(first: &str) -> bool {
+    if matches!(first, "crate" | "super" | "self") {
+        return true;
+    }
+    if matches!(first, "std" | "core" | "alloc" | "Self") {
+        return false;
+    }
+    // Lowercase-starting path segments are module or crate identifiers (not Types/Enums like `Option::Some`).
+    first
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+}
+
+pub(crate) fn extract_symbol_hint(segs: &[String]) -> Vec<String> {
+    segs.last()
+        .map_or_else(Vec::new, |last| symbol_hint_from_last(last))
+}
+
+fn symbol_hint_from_last(last: &str) -> Vec<String> {
+    if matches!(last, "self" | "super" | "crate" | "*") || last.is_empty() {
+        return Vec::new();
+    }
+    vec![last.to_string()]
+}
+
+pub(crate) fn qualified_reference(
+    node: Node<'_>,
+    source: &str,
+    accept: impl FnOnce(&str) -> bool,
+) -> Option<RawImport> {
+    let mut segments = Vec::new();
+    collect_path_segments(node, source, &mut segments);
+    let [first, _, ..] = segments.as_slice() else {
+        return None;
+    };
+    if !accept(first) {
+        return None;
+    }
+    Some(RawImport {
+        specifier: segments.join("::"),
+        kind: ImportKind::Import,
+        line: node.start_position().row + 1,
+        symbols: extract_symbol_hint(&segments),
+    })
+}
+
+/// Collect references to explicitly renamed modules outside the usual
+/// naming convention. Inline children have their own import scope.
+pub(crate) fn alias_references(
+    root: Node<'_>,
+    source: &str,
+    aliases: &std::collections::HashSet<&str>,
+) -> Vec<(bool, RawImport)> {
+    let mut references = Vec::new();
+    crate::inline_modules::for_each_item(root, source, false, |item| {
+        if !item.path.is_empty() {
+            return;
+        }
+        let mut pending = vec![item.node];
+        while let Some(node) = pending.pop() {
+            match node.kind() {
+                "use_declaration" | "mod_item" => {}
+                "scoped_identifier" | "scoped_type_identifier" => {
+                    if let Some(raw) =
+                        qualified_reference(node, source, |first| aliases.contains(first))
+                    {
+                        references.push((item.test_only, raw));
+                    }
+                }
+                _ => pending.extend(node.named_children(&mut node.walk())),
+            }
+        }
+    });
+    references
 }

@@ -92,7 +92,10 @@ pub(crate) fn resolve_file_graph_with<'r>(
         let mut external_set = BTreeSet::new();
         let mut unresolved_set = BTreeSet::new();
 
-        for raw in &pf.raw_imports {
+        let aliases = index
+            .rust_module_paths
+            .module_references(&pf.path, include_tests);
+        for raw in pf.raw_imports.iter().chain(aliases) {
             if raw.kind == ImportKind::ModuleDecl && !include_mod_decls {
                 continue;
             }

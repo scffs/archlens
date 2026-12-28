@@ -49,6 +49,12 @@ impl ProjectIndex {
                 if !extra.imports.is_empty() {
                     rust_imports.insert(pf.path.clone(), extra.imports);
                 }
+                if !extra.alias_references.is_empty() {
+                    index
+                        .rust_module_paths
+                        .alias_references
+                        .insert(pf.path.clone(), extra.alias_references);
+                }
                 if !extra.module_paths.is_empty() {
                     index
                         .rust_module_paths
