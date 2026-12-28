@@ -9,7 +9,8 @@ use crate::parser::syntax::{
     LanguageParser, Walk, count_non_empty_lines, node_text, parse_tree, walk_tree,
 };
 
-pub(crate) use crate::rust_use::collect_path_segments;
+pub(crate) use crate::rust_use::{collect_path_segments, is_rust_path_candidate};
+use crate::rust_use::{extract_symbol_hint, qualified_reference};
 
 pub struct RustParser;
 
@@ -237,20 +238,7 @@ fn collect_body_references(node: Node<'_>, source: &str, imports: &mut Vec<RawIm
         match child.kind() {
             "use_declaration" => collect_use_declaration(child, source, imports),
             "scoped_identifier" | "scoped_type_identifier" => {
-                let mut segs = Vec::new();
-                collect_path_segments(child, source, &mut segs);
-                if segs.len() >= 2
-                    && let Some(first) = segs.first().map(String::as_str)
-                    && is_rust_path_candidate(first)
-                {
-                    let symbols = extract_symbol_hint(&segs);
-                    imports.push(RawImport {
-                        specifier: segs.join("::"),
-                        kind: ImportKind::Import,
-                        line: child.start_position().row + 1,
-                        symbols,
-                    });
-                }
+                imports.extend(qualified_reference(child, source, is_rust_path_candidate));
             }
             _ => return Walk::Descend,
         }
@@ -285,30 +273,4 @@ fn collect_use_declaration(node: Node<'_>, source: &str, imports: &mut Vec<RawIm
             });
         });
     }
-}
-
-fn extract_symbol_hint(segs: &[String]) -> Vec<String> {
-    segs.last()
-        .map_or_else(Vec::new, |last| symbol_hint_from_last(last))
-}
-
-fn symbol_hint_from_last(last: &str) -> Vec<String> {
-    if matches!(last, "self" | "super" | "crate" | "*") || last.is_empty() {
-        return Vec::new();
-    }
-    vec![last.to_string()]
-}
-
-pub(crate) fn is_rust_path_candidate(first: &str) -> bool {
-    if matches!(first, "crate" | "super" | "self") {
-        return true;
-    }
-    if matches!(first, "std" | "core" | "alloc" | "Self") {
-        return false;
-    }
-    // Lowercase-starting path segments are module or crate identifiers (not Types/Enums like `Option::Some`).
-    first
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
 }

@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::domain::model::RawImport;
+
 pub(super) type ModuleImports = HashMap<Box<str>, Option<Box<str>>>;
 pub(super) type ResolvedImports = HashMap<String, HashMap<Box<str>, Box<str>>>;
 
@@ -53,9 +55,29 @@ pub struct RustModulePaths {
     relocated: HashSet<String>,
     // Only accessible by local paths, never via another workspace crate.
     pub(super) imports: ResolvedImports,
+    pub(super) alias_references: HashMap<String, Vec<(bool, RawImport)>>,
 }
 
 impl RustModulePaths {
+    pub(super) fn module_references(
+        &self,
+        file: &str,
+        include_tests: bool,
+    ) -> impl Iterator<Item = &RawImport> {
+        self.alias_references
+            .get(file)
+            .into_iter()
+            .flatten()
+            .filter_map(move |(test_only, raw)| {
+                if *test_only && !include_tests {
+                    return None;
+                }
+                let (alias, _) = raw.specifier.split_once("::")?;
+                self.imports.get(file)?.get(alias)?;
+                Some(raw)
+            })
+    }
+
     pub(crate) fn register(&mut self, file: &str, paths: Vec<(String, Option<String>)>) {
         let entries = self.children.entry(file.to_string()).or_default();
         for (name, path) in paths {

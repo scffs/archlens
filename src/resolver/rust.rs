@@ -21,6 +21,7 @@ pub(crate) struct AliasedReExport {
 pub(crate) struct RustResolutionSymbols {
     pub(crate) module_paths: Vec<(String, Option<String>)>,
     pub(super) imports: ModuleImports,
+    pub(super) alias_references: Vec<(bool, RawImport)>,
     pub(crate) extra_decls: Vec<String>,
     pub(crate) local_bindings: HashSet<String>,
     pub(crate) aliased_reexports: Vec<AliasedReExport>,
@@ -55,6 +56,21 @@ pub(crate) fn symbols_from_tree(
         let root = tree.root_node();
         walk_resolution_symbols(root, file, source, imports, &mut out);
         out.imports = local_module_imports(out.imports, imports);
+        // An explicitly renamed module can start with an uppercase or non-ASCII
+        // character. Normal type references such as Option::Some stay excluded.
+        let aliases: HashSet<_> = out
+            .imports
+            .iter()
+            .filter_map(|(name, path)| {
+                let name = name.as_ref();
+                let original = path.as_deref()?.rsplit("::").next()?;
+                (name != original).then_some(name)
+            })
+            .filter(|name| !crate::rust_use::is_rust_path_candidate(name))
+            .collect();
+        if !aliases.is_empty() {
+            out.alias_references = crate::rust_use::alias_references(root, source, &aliases);
+        }
         let local: HashSet<_> = imports
             .iter()
             .filter_map(|raw| raw.specifier.strip_prefix("self::"))
