@@ -150,37 +150,35 @@ fn try_resolve_file_candidate(index: &ProjectIndex, candidate: &str) -> Option<S
         return Some(candidate.to_string());
     }
 
-    for (from_ext, replacements) in [
-        (".js", &[".ts", ".tsx", ".mts", ".vue"][..]),
-        (".jsx", &[".tsx", ".ts"][..]),
-        (".mjs", &[".mts", ".ts"][..]),
-        (".cjs", &[".cts", ".ts"][..]),
-    ] {
-        if let Some(stem) = candidate.strip_suffix(from_ext) {
-            for repl in replacements {
-                let alt = format!("{stem}{repl}");
-                if index.known_files.contains(&alt) {
-                    return Some(alt);
-                }
+    if let Some((stem, ext)) = candidate.rsplit_once('.') {
+        let replacements: &[&str] = match ext {
+            "js" => &["ts", "tsx", "mts", "vue", "d.ts"],
+            "jsx" => &["tsx", "ts", "d.ts"],
+            "mjs" => &["mts", "ts", "d.mts"],
+            "cjs" => &["cts", "ts", "d.cts"],
+            "ts" | "tsx" => &["d.ts"],
+            "mts" => &["d.mts"],
+            "cts" => &["d.cts"],
+            _ => &[],
+        };
+        for repl in replacements {
+            let alt = format!("{stem}.{repl}");
+            if index.known_files.contains(&alt) {
+                return Some(alt);
             }
         }
     }
 
-    for ext in js_ts_extensions() {
-        let with_ext = format!("{candidate}.{ext}");
-        if index.known_files.contains(&with_ext) {
-            return Some(with_ext);
-        }
-    }
+    resolve_with_extension(index, candidate)
+        .or_else(|| resolve_with_extension(index, &join_posix(candidate, "index")))
+}
 
-    for ext in js_ts_extensions() {
-        let index_file = join_posix(candidate, &format!("index.{ext}"));
-        if index.known_files.contains(&index_file) {
-            return Some(index_file);
-        }
-    }
-
-    None
+fn resolve_with_extension(index: &ProjectIndex, stem: &str) -> Option<String> {
+    // Keep implementation edges when a declaration exists alongside the source.
+    js_ts_extensions()
+        .chain(["d.ts"])
+        .map(|ext| format!("{stem}.{ext}"))
+        .find(|path| index.known_files.contains(path))
 }
 
 fn tsconfig_pattern_specificity(pattern: &str) -> (u8, usize, usize) {

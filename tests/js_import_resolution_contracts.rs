@@ -4,6 +4,62 @@ use archlens::resolver::js_ts::{
 use archlens::resolver::{JsPackageInfo, ProjectIndex, ResolveOutcome, TsConfigInfo};
 
 #[test]
+fn typescript_finds_declarations_for_local_modules_without_replacing_implementations() {
+    let index = ProjectIndex {
+        known_files: [
+            "src/openapi.d.ts",
+            "src/schema/index.d.ts",
+            "src/esm.d.mts",
+            "src/common.d.cts",
+            "src/live.ts",
+            "src/live.d.ts",
+            "src/live/index.ts",
+            "src/widget.js",
+            "src/widget.d.ts",
+        ]
+        .map(str::to_owned)
+        .into(),
+        tsconfigs: vec![TsConfigInfo {
+            dir: "src".to_owned(),
+            base_dir: "src".to_owned(),
+            paths: vec![("@/*".to_owned(), vec!["src/*".to_owned()])],
+            has_base_url: false,
+        }],
+        ..ProjectIndex::default()
+    };
+
+    for (specifier, target) in [
+        ("@/openapi", "src/openapi.d.ts"),
+        ("./openapi", "src/openapi.d.ts"),
+        ("./openapi.js", "src/openapi.d.ts"),
+        ("./openapi.jsx", "src/openapi.d.ts"),
+        ("./openapi.ts", "src/openapi.d.ts"),
+        ("./openapi.tsx", "src/openapi.d.ts"),
+        ("./schema", "src/schema/index.d.ts"),
+        ("./esm.mjs", "src/esm.d.mts"),
+        ("./esm.mts", "src/esm.d.mts"),
+        ("./common.cjs", "src/common.d.cts"),
+        ("./common.cts", "src/common.d.cts"),
+        ("./live", "src/live.ts"),
+        ("./live.js", "src/live.ts"),
+        ("./widget", "src/widget.js"),
+    ] {
+        assert_eq!(
+            resolve_js_ts_import(&index, "src/main.ts", specifier),
+            ResolveOutcome::Internal(target.to_owned()),
+            "{specifier}",
+        );
+    }
+
+    for specifier in ["./esm", "./common.mjs", "./openapi.cjs"] {
+        assert_eq!(
+            resolve_js_ts_import(&index, "src/main.ts", specifier),
+            ResolveOutcome::Unresolved(specifier.to_owned()),
+        );
+    }
+}
+
+#[test]
 fn javascript_resolves_relative_directory_imports_and_preserves_remote_urls() {
     let index = ProjectIndex {
         known_files: ["workspace/src/index.ts", "workspace/index.ts"]
@@ -38,9 +94,13 @@ fn javascript_resolves_relative_directory_imports_and_preserves_remote_urls() {
 #[test]
 fn javascript_resolves_workspace_scoped_packages_by_root_or_subpath() {
     let index = ProjectIndex {
-        known_files: ["packages/core/entry.ts", "packages/core/src/feature.ts"]
-            .map(str::to_owned)
-            .into(),
+        known_files: [
+            "packages/core/entry.ts",
+            "packages/core/src/feature.ts",
+            "packages/core/src/generated/schema.d.ts",
+        ]
+        .map(str::to_owned)
+        .into(),
         js_packages: [(
             "@scope/core".to_owned(),
             JsPackageInfo {
@@ -56,6 +116,10 @@ fn javascript_resolves_workspace_scoped_packages_by_root_or_subpath() {
     for (specifier, target) in [
         ("@scope/core", "packages/core/entry.ts"),
         ("@scope/core/feature", "packages/core/src/feature.ts"),
+        (
+            "@scope/core/generated/schema",
+            "packages/core/src/generated/schema.d.ts",
+        ),
     ] {
         assert_eq!(
             resolve_js_ts_import(&index, "app/entry.ts", specifier),
