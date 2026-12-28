@@ -482,16 +482,28 @@ pub(super) fn crate_root(
     ))
 }
 
+pub(super) struct ParentModule<'a> {
+    base: String,
+    pub(super) file: Option<&'a str>,
+    pub(super) inline_scope: &'a str,
+}
+
 pub(super) fn parent_module<'a>(
     index: &'a ProjectIndex,
     from_file: &'a str,
     ups: usize,
-) -> Option<(String, Option<&'a str>)> {
+) -> Option<ParentModule<'a>> {
     let mut base = module_dir(index, from_file);
     let mut parent = Some(from_file);
+    let mut inline_scope = "";
     for _ in 0..ups {
-        if let Some(owner) = parent.and_then(|file| index.rust_module_paths.owner(file)) {
+        // A single file can declare multiple levels of inline modules.
+        // Each super consumes one module, even when the file stays the same.
+        if !inline_scope.is_empty() {
+            inline_scope = inline_scope.rsplit_once('/').map_or("", |(scope, _)| scope);
+        } else if let Some(owner) = parent.and_then(|file| index.rust_module_paths.owner(file)) {
             let file = owner.parent.as_deref()?;
+            inline_scope = &owner.inline_scope;
             parent = Some(file);
             base = module_dir(index, file);
         } else {
@@ -506,7 +518,11 @@ pub(super) fn parent_module<'a>(
             .find_map(|path| index.known_files.get(path).map(String::as_str));
         }
     }
-    Some((base, parent))
+    Some(ParentModule {
+        base,
+        file: parent,
+        inline_scope,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -571,10 +587,10 @@ fn local_module_match<'a>(
         .or_else(|| module_match(index, owner, base, segments))
 }
 
-fn resolve_rust_path_core<'a>(
-    index: &ProjectIndex,
-    from_file: &str,
-    segments: &'a [&'a str],
+fn resolve_rust_path_core<'a, 'path>(
+    index: &'path ProjectIndex,
+    from_file: &'path str,
+    segments: &'a mut Vec<&'path str>,
     lookup: ModuleLookup,
 ) -> RustPathMatch<'a> {
     match segments[0] {
@@ -615,17 +631,23 @@ fn resolve_rust_path_core<'a>(
             while ups < segments.len() && segments[ups] == "super" {
                 ups += 1;
             }
-            let Some((base, parent)) = parent_module(index, from_file, ups) else {
+            let Some(parent) = parent_module(index, from_file, ups) else {
                 return RustPathMatch::UnresolvedLocal;
             };
-            if let Some(found) = local_module_match(index, parent, &base, &segments[ups..], lookup)
+            let tail = if parent.inline_scope.is_empty() {
+                &segments[ups..]
+            } else {
+                segments.splice(..ups, parent.inline_scope.split('/'));
+                segments.as_slice()
+            };
+            if let Some(found) = local_module_match(index, parent.file, &parent.base, tail, lookup)
             {
                 return found;
             }
-            if let Some(file) = parent {
+            if let Some(file) = parent.file {
                 return RustPathMatch::DirectFile {
                     file: file.to_owned(),
-                    tail: &segments[ups..],
+                    tail,
                 };
             }
             RustPathMatch::UnresolvedLocal
@@ -707,7 +729,7 @@ pub(crate) fn resolve_rust_usage(
 ) -> Option<(String, Vec<String>, bool)> {
     let cleaned = specifier.trim_start_matches("::");
     let is_wildcard = cleaned == "*" || cleaned.ends_with("::*");
-    let segments: Vec<&str> = cleaned
+    let mut segments: Vec<&str> = cleaned
         .split("::")
         .filter(|s| !s.is_empty() && *s != "*")
         .collect();
@@ -715,13 +737,14 @@ pub(crate) fn resolve_rust_usage(
         return None;
     }
 
+    let prefix = segments[0];
     let (mut file, mut tail) =
-        resolve_rust_path_core(index, from_file, &segments, ModuleLookup::Binding)
+        resolve_rust_path_core(index, from_file, &mut segments, ModuleLookup::Binding)
             .file_and_tail()?;
     if let Some(visit) = visit {
         // Each hop consumes at least the name of the module, even in a cycle.
         while let Some(found) = imported_module(index, &file, tail, ModuleLookup::Target) {
-            if index.rust_crates.contains_key(segments[0])
+            if index.rust_crates.contains_key(prefix)
                 && !index
                     .reexports
                     .contains_key(&(file.clone(), tail[0].to_owned()))
@@ -749,7 +772,7 @@ fn resolve_rust_import_inner(
     }
 
     let cleaned = raw.specifier.trim_start_matches("::");
-    let segments: Vec<&str> = cleaned
+    let mut segments: Vec<&str> = cleaned
         .split("::")
         .filter(|s| !s.is_empty() && *s != "*")
         .collect();
@@ -757,7 +780,7 @@ fn resolve_rust_import_inner(
         return ResolveOutcome::External(String::new());
     }
 
-    let resolved = resolve_rust_path_core(index, from_file, &segments, ModuleLookup::Target);
+    let resolved = resolve_rust_path_core(index, from_file, &mut segments, ModuleLookup::Target);
     let (file, tail, require_symbol) = match resolved {
         RustPathMatch::Module { file, tail } | RustPathMatch::DirectFile { file, tail } => {
             (file, tail, false)
@@ -852,12 +875,12 @@ pub(super) fn forwarded_name(
     if !index.rust_local_bindings.contains_key(target) {
         return None;
     }
-    let parts: Vec<_> = specifier.split("::").filter(|p| !p.is_empty()).collect();
+    let mut parts: Vec<_> = specifier.split("::").filter(|p| !p.is_empty()).collect();
     if parts.is_empty() {
         return None;
     }
     let (file, tail) =
-        resolve_rust_path_core(index, from, &parts, ModuleLookup::Target).file_and_tail()?;
+        resolve_rust_path_core(index, from, &mut parts, ModuleLookup::Target).file_and_tail()?;
     if file != target {
         return None;
     }

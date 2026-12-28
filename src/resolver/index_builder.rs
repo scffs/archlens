@@ -343,9 +343,22 @@ impl ProjectIndex {
 
 // Only link named imports whose entire path leads to declared files.
 // An enum or a function in a module does not introduce a new module.
-fn declared_path<'a>(index: &'a ProjectIndex, mut file: &'a str, path: &str) -> Option<&'a str> {
-    for name in path.split("::").filter(|name| !name.is_empty()) {
-        file = index.rust_module_paths.declared(file, name)?.as_deref()?;
+fn declared_path<'a>(
+    index: &'a ProjectIndex,
+    mut file: &'a str,
+    scope: &str,
+    path: &str,
+) -> Option<&'a str> {
+    let segments: Vec<_> = scope
+        .split('/')
+        .chain(path.split("::"))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut tail = segments.as_slice();
+    while !tail.is_empty() {
+        let (target, rest) = index.rust_module_paths.child(file, tail)?;
+        file = target?;
+        tail = rest;
     }
     index.known_files.get(file).map(String::as_str)
 }
@@ -361,7 +374,7 @@ fn module_imports(index: &ProjectIndex, uses: &HashMap<String, ModuleImports>) -
             let Some(path) = spelling.as_deref() else {
                 continue;
             };
-            let (owner, path) = if let Some(path) = path.strip_prefix("crate::") {
+            let (owner, scope, path) = if let Some(path) = path.strip_prefix("crate::") {
                 let Some(entry) = root
                     .get_or_init(|| rust::crate_root(index, file).and_then(|(_, entry)| entry))
                     .as_ref()
@@ -369,30 +382,40 @@ fn module_imports(index: &ProjectIndex, uses: &HashMap<String, ModuleImports>) -
                 else {
                     continue;
                 };
-                (entry.as_str(), path)
+                (entry.as_str(), "", path)
             } else if path.starts_with("super::") {
                 let ups = path
                     .split("::")
                     .take_while(|part| matches!(*part, "super"))
                     .count();
-                let Some((_, Some(parent))) = rust::parent_module(index, file, ups) else {
+                let Some(rust::ParentModule {
+                    file: Some(parent),
+                    inline_scope,
+                    ..
+                }) = rust::parent_module(index, file, ups)
+                else {
                     continue;
                 };
-                (parent, path.trim_start_matches("super::"))
+                (parent, inline_scope, path.trim_start_matches("super::"))
             } else {
-                (file.as_str(), path.strip_prefix("self::").unwrap_or(path))
+                (
+                    file.as_str(),
+                    "",
+                    path.strip_prefix("self::").unwrap_or(path),
+                )
             };
             let key = (file.as_str(), name.as_ref());
             let (prefix, rest) = path.split_once("::").unwrap_or((path, ""));
-            if uses
-                .get(owner)
-                .is_some_and(|bindings| bindings.contains_key(prefix))
+            if scope.is_empty()
+                && uses
+                    .get(owner)
+                    .is_some_and(|bindings| bindings.contains_key(prefix))
             {
                 pending
                     .entry((owner, prefix))
                     .or_default()
                     .push((key, rest));
-            } else if let Some(target) = declared_path(index, owner, path) {
+            } else if let Some(target) = declared_path(index, owner, scope, path) {
                 direct.insert(name.clone(), Box::from(target));
             }
         }
@@ -413,7 +436,7 @@ fn module_imports(index: &ProjectIndex, uses: &HashMap<String, ModuleImports>) -
     while let Some((key, target)) = ready.pop() {
         if let Some(users) = pending.remove(&key) {
             for (user, rest) in users {
-                if let Some(child) = declared_path(index, target, rest) {
+                if let Some(child) = declared_path(index, target, "", rest) {
                     result
                         .entry(user.0.to_owned())
                         .or_default()

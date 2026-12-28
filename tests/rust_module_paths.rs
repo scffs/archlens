@@ -1180,3 +1180,97 @@ fn shared_sources_in_one_crate_retain_their_common_root() {
     assert_eq!(targets(&report, "src/nested/shared.rs"), ["src/main.rs"]);
     assert_eq!(report.unresolved_import_count, 0);
 }
+
+#[test]
+fn super_counts_inline_parents_for_both_conventional_and_redirected_files() {
+    let source = "use super::model::ID;
+use super::super::model::ID as MID;
+use super::super::super::model::ID as ROOT;";
+    let root = project(&[
+        (
+            "src/lib.rs",
+            r#"pub mod model;
+pub mod api {
+    pub mod model;
+    pub mod layer {
+        #[path="storage/actual.rs"] pub mod model;
+        pub mod reader;
+        #[path="storage/other.rs"] pub mod shifted;
+    }
+}"#,
+        ),
+        ("src/model.rs", "pub const ID:u8 = 0;"),
+        ("src/api/model.rs", "pub const ID:u8 = 1;"),
+        ("src/api/layer/storage/actual.rs", "pub const ID:u8 = 2;"),
+        ("src/api/layer/reader.rs", source),
+        ("src/api/layer/storage/other.rs", source),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    for caller in ["src/api/layer/reader.rs", "src/api/layer/storage/other.rs"] {
+        let mut edges: Vec<_> = report
+            .file_graph
+            .edges
+            .iter()
+            .filter(|edge| edge.from == caller)
+            .map(|edge| (edge.to.as_str(), edge.lines.as_slice()))
+            .collect();
+        edges.sort_unstable();
+        assert_eq!(
+            edges,
+            [
+                ("src/api/layer/storage/actual.rs", &[1][..]),
+                ("src/api/model.rs", &[2][..]),
+                ("src/model.rs", &[3][..]),
+            ],
+            "{caller}"
+        );
+    }
+    assert_eq!(report.unresolved_import_count, 0);
+}
+
+#[test]
+fn super_in_an_inline_parent_keeps_only_the_selected_export_alive() {
+    let root = project(&[
+        (
+            "src/lib.rs",
+            "pub mod model; pub mod data; pub mod api { pub mod model; mod reader; }",
+        ),
+        ("src/data.rs", "pub const LIVE:u8=1;pub const OTHER:u8=2;"),
+        ("src/model.rs", "pub use crate::data::OTHER as VALUE;"),
+        ("src/api/model.rs", "pub use crate::data::LIVE as VALUE;"),
+        (
+            "src/api/reader.rs",
+            "use super::model as selected;\npub fn read()->u8 {selected::VALUE}",
+        ),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    let unused = find_unused_reexports(&config).unwrap();
+    assert_eq!(unused.unused.len(), 1);
+    assert_eq!(unused.unused[0].file, "src/model.rs");
+    let report = analyze(&config).unwrap();
+    assert_eq!(
+        targets(&report, "src/api/reader.rs"),
+        ["src/api/model.rs", "src/data.rs"]
+    );
+}
+
+#[test]
+fn distinct_inline_parents_in_the_same_file_are_ambiguous() {
+    let root = project(&[
+        (
+            "src/lib.rs",
+            r#"pub const ROOT:u8=1;
+mod a { pub const ID:u8=2; #[path="../shared.rs"] mod reader; }
+mod b { pub const ID:u8=3; #[path="../shared.rs"] mod reader; }"#,
+        ),
+        ("src/shared.rs", "use crate::ROOT;\nuse super::ID;"),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    assert_eq!(targets(&report, "src/shared.rs"), ["src/lib.rs"]);
+    assert_eq!(report.unresolved_import_count, 1);
+}

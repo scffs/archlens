@@ -18,11 +18,11 @@ impl Children {
             .insert(name, target);
     }
 
-    fn targets(&self) -> impl Iterator<Item = &str> {
+    fn declarations(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0
             .values()
-            .flat_map(|paths| paths.values())
-            .filter_map(Option::as_deref)
+            .flat_map(|paths| paths.iter())
+            .filter_map(|(name, path)| Some((name.as_str(), path.as_deref()?)))
     }
 
     fn lookup(&self, name: &str) -> Option<&Option<String>> {
@@ -43,6 +43,7 @@ impl Children {
 #[derive(Debug)]
 pub(super) struct Owner {
     pub(super) parent: Option<Box<str>>,
+    pub(super) inline_scope: Box<str>,
     pub(super) root: Option<Box<str>>,
 }
 
@@ -90,16 +91,20 @@ impl RustModulePaths {
 
     pub(super) fn connect_roots(&mut self) {
         for (file, children) in &self.children {
-            for target in children.targets() {
+            for (name, target) in children.declarations() {
+                let scope = name.rsplit_once('/').map_or("", |(scope, _)| scope);
                 self.owners
                     .entry(target.into())
                     .and_modify(|owner| {
-                        if owner.parent.as_deref() != Some(file) {
+                        if owner.parent.as_deref() != Some(file)
+                            || owner.inline_scope.as_ref() != scope
+                        {
                             owner.parent = None;
                         }
                     })
                     .or_insert_with(|| Owner {
                         parent: Some(file.as_str().into()),
+                        inline_scope: scope.into(),
                         root: None,
                     });
             }
@@ -117,7 +122,7 @@ impl RustModulePaths {
             let Some(children) = self.children.get(file) else {
                 continue;
             };
-            for child in children.targets() {
+            for (_, child) in children.declarations() {
                 let Some(owner) = self.owners.get_mut(child) else {
                     continue;
                 };
