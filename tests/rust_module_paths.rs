@@ -1044,3 +1044,139 @@ fn sibling_modules_can_reach_members_of_restricted_reexports() {
         assert_eq!(unused, ["IDLE"], "{visibility}");
     }
 }
+
+#[test]
+fn nested_files_use_the_binary_that_declares_them() {
+    let source = "use crate::ROOT;\nuse super::super::ROOT as OUTER;";
+    let root = project(&[
+        (
+            "Cargo.toml",
+            "[package]\nname=\"owners\"\nversion=\"0.1.0\"",
+        ),
+        ("src/lib.rs", "pub const ROOT:u32 = 1;"),
+        (
+            "src/main.rs",
+            "pub const ROOT:u32 = 2;mod group; fn main() {}",
+        ),
+        ("src/group.rs", "mod nested;"),
+        ("src/group/nested.rs", source),
+        (
+            "tests/suite/main.rs",
+            r#"pub const ROOT:u32 = 3; #[path="../outside/nested.rs"] mod group;"#,
+        ),
+        (
+            "tests/outside/nested.rs",
+            r#"#[path="storage/actual.rs"] mod other; mod standard;"#,
+        ),
+        ("tests/outside/storage/actual.rs", source),
+        ("tests/outside/standard.rs", source),
+        ("tests/flat.rs", "pub const ROOT:u32 = 4;mod support;"),
+        (
+            "tests/support/mod.rs",
+            "use crate::ROOT;\nuse super::ROOT as OUTER;",
+        ),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    config.include_tests = true;
+    let report = analyze(&config).unwrap();
+    for (from, to) in [
+        ("src/group/nested.rs", "src/main.rs"),
+        ("tests/outside/storage/actual.rs", "tests/suite/main.rs"),
+        ("tests/outside/standard.rs", "tests/suite/main.rs"),
+        ("tests/support/mod.rs", "tests/flat.rs"),
+    ] {
+        assert_eq!(targets(&report, from), [to], "{from}");
+        let edge = report
+            .file_graph
+            .edges
+            .iter()
+            .find(|e| e.from == from)
+            .unwrap();
+        assert_eq!(edge.lines, [1, 2], "{from}");
+    }
+    assert_eq!(report.unresolved_import_count, 0);
+}
+
+#[test]
+fn a_binary_consumer_keeps_its_own_export_alive() {
+    let root = project(&[
+        (
+            "Cargo.toml",
+            "[package]\nname=\"owners\"\nversion=\"0.1.0\"\nedition=\"2024\"",
+        ),
+        ("src/lib.rs", "mod shared; pub use shared::VALUE;"),
+        ("src/shared.rs", "pub const VALUE:u32 = 80;"),
+        (
+            "src/main.rs",
+            "mod actual; pub use actual::VALUE; mod group; fn main() {}",
+        ),
+        ("src/actual.rs", "pub const VALUE:u32 = 42;"),
+        ("src/group.rs", "mod reader;"),
+        ("src/group/reader.rs", "use crate::VALUE;"),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    assert_eq!(targets(&report, "src/group/reader.rs"), ["src/actual.rs"]);
+    let exports = find_unused_reexports(&config).unwrap();
+    assert_eq!(exports.reexports_checked, 2);
+    assert_eq!(exports.unused.len(), 1);
+    assert_eq!(exports.unused[0].file, "src/lib.rs");
+}
+
+#[test]
+fn shared_test_helpers_cannot_borrow_the_library_root() {
+    let root = project(&[
+        (
+            "Cargo.toml",
+            "[package]\nname=\"owners\"\nversion=\"0.1.0\"",
+        ),
+        ("src/lib.rs", "pub const ROOT:u32 = 0; pub mod model;"),
+        ("src/model.rs", "pub const VALUE:u32 = 0;"),
+        (
+            "tests/left.rs",
+            r#"pub const ROOT:u32=1; mod support; #[path="a/data.rs"] mod model;"#,
+        ),
+        (
+            "tests/right.rs",
+            r#"pub const ROOT:u32=2; mod support; #[path="b/data.rs"] mod model;"#,
+        ),
+        ("tests/a/data.rs", "pub const VALUE:u32 = 1;"),
+        ("tests/b/data.rs", "pub const VALUE:u32 = 2;"),
+        (
+            "tests/support/mod.rs",
+            "use crate::ROOT;\nuse super::ROOT as OTHER;\nmod deeper;",
+        ),
+        ("tests/support/deeper.rs", "use crate::model::VALUE;"),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.include_tests = true;
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    assert_eq!(report.total_internal_edges, 0);
+    assert_eq!(report.unresolved_import_count, 3);
+}
+
+#[test]
+fn shared_sources_in_one_crate_retain_their_common_root() {
+    let root = project(&[
+        (
+            "Cargo.toml",
+            "[package]\nname=\"owners\"\nversion=\"0.1.0\"",
+        ),
+        ("src/lib.rs", "pub const ROOT:u32=0;"),
+        (
+            "src/main.rs",
+            "pub const ROOT:u32=1; mod a; mod b; fn main() {}",
+        ),
+        ("src/a.rs", r#"#[path="nested/shared.rs"] mod helper;"#),
+        ("src/b.rs", r#"#[path="nested/shared.rs"] mod helper;"#),
+        ("src/nested/shared.rs", "use crate::ROOT;"),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    assert_eq!(targets(&report, "src/nested/shared.rs"), ["src/main.rs"]);
+    assert_eq!(report.unresolved_import_count, 0);
+}

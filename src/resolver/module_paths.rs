@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) type ModuleImports = HashMap<Box<str>, Option<Box<str>>>;
 pub(super) type ResolvedImports = HashMap<String, HashMap<Box<str>, Box<str>>>;
@@ -16,6 +16,13 @@ impl Children {
             .insert(name, target);
     }
 
+    fn targets(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .values()
+            .flat_map(|paths| paths.values())
+            .filter_map(Option::as_deref)
+    }
+
     fn lookup(&self, name: &str) -> Option<&Option<String>> {
         self.0.get(&name.split('/').count())?.get(name)
     }
@@ -31,12 +38,19 @@ impl Children {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct Owner {
+    pub(super) parent: Option<Box<str>>,
+    pub(super) root: Option<Box<str>>,
+}
+
 /// Module paths and imported module names are local to each file. Two Cargo test
 /// binaries can share a directory and assign the same name to different files.
 #[derive(Debug, Default)]
 pub struct RustModulePaths {
     pub(super) children: HashMap<String, Children>,
-    relocated: HashMap<String, Option<String>>,
+    owners: HashMap<Box<str>, Owner>,
+    relocated: HashSet<String>,
     // Only accessible by local paths, never via another workspace crate.
     pub(super) imports: ResolvedImports,
 }
@@ -46,27 +60,64 @@ impl RustModulePaths {
         let entries = self.children.entry(file.to_string()).or_default();
         for (name, path) in paths {
             if let Some(target) = &path {
-                // Shared helpers can have several parents. In that case the
-                // path alone does not identify a unique enclosing module.
-                self.relocated
-                    .entry(target.clone())
-                    .and_modify(|parent| {
-                        if parent.as_deref() != Some(file) {
-                            *parent = None;
-                        }
-                    })
-                    .or_insert_with(|| Some(file.to_owned()));
+                self.relocated.insert(target.clone());
             }
             entries.insert(name, path);
         }
     }
 
-    pub(super) fn uses_parent(&self, file: &str) -> bool {
-        self.relocated.contains_key(file)
+    pub(super) fn connect_roots(&mut self) {
+        for (file, children) in &self.children {
+            for target in children.targets() {
+                self.owners
+                    .entry(target.into())
+                    .and_modify(|owner| {
+                        if owner.parent.as_deref() != Some(file) {
+                            owner.parent = None;
+                        }
+                    })
+                    .or_insert_with(|| Owner {
+                        parent: Some(file.as_str().into()),
+                        root: None,
+                    });
+            }
+        }
+        // A shared file can have different parents in the same crate. Propagate
+        // once for the first root and once more if another crate also loads it.
+        let mut pending: Vec<_> = self
+            .children
+            .keys()
+            .filter(|file| !self.owners.contains_key(file.as_str()))
+            .map(|file| (file.as_str(), Some(file.as_str())))
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some((file, root)) = pending.pop() {
+            let Some(children) = self.children.get(file) else {
+                continue;
+            };
+            for child in children.targets() {
+                let Some(owner) = self.owners.get_mut(child) else {
+                    continue;
+                };
+                if seen.insert(child) {
+                    owner.root = root.map(Into::into);
+                    pending.push((child, root));
+                } else if let Some(previous) = owner.root.as_deref()
+                    && Some(previous) != root
+                {
+                    owner.root = None;
+                    pending.push((child, None));
+                }
+            }
+        }
     }
 
-    pub(super) fn parent(&self, file: &str) -> Option<&str> {
-        self.relocated.get(file)?.as_deref()
+    pub(super) fn uses_parent(&self, file: &str) -> bool {
+        self.relocated.contains(file)
+    }
+
+    pub(super) fn owner(&self, file: &str) -> Option<&Owner> {
+        self.owners.get(file)
     }
 
     pub(super) fn declared(&self, file: &str, name: &str) -> Option<&Option<String>> {
