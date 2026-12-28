@@ -7,7 +7,7 @@ use crate::domain::model::{ImportKind, Language, ParsedFile};
 use crate::paths::{join_posix, normalize_rel_path, parent_dir};
 use crate::resolver::dispatch::BuiltinResolvers;
 use crate::resolver::index::{ImportResolver, ProjectIndex, ResolveOutcome};
-use crate::resolver::module_paths::ModuleImports;
+use crate::resolver::module_paths::{ModuleImports, ResolvedImports};
 use crate::resolver::rust::{AliasedReExport, extract_rust_resolution_symbols};
 use crate::resolver::{go, js_ts, python, rust};
 
@@ -124,7 +124,7 @@ impl ProjectIndex {
         for (file, name) in public {
             if let Some(target) = modules.get(file).and_then(|names| names.get(name)) {
                 self.reexports
-                    .insert((file.to_owned(), name.to_owned()), target.clone());
+                    .insert((file.to_owned(), name.to_owned()), target.to_string());
             }
         }
         self.rust_module_paths.imports = modules;
@@ -343,15 +343,12 @@ fn declared_path<'a>(index: &'a ProjectIndex, mut file: &'a str, path: &str) -> 
     index.known_files.get(file).map(String::as_str)
 }
 
-fn module_imports(
-    index: &ProjectIndex,
-    uses: &HashMap<String, ModuleImports>,
-) -> HashMap<String, HashMap<String, String>> {
+fn module_imports(index: &ProjectIndex, uses: &HashMap<String, ModuleImports>) -> ResolvedImports {
     type Binding<'a> = (&'a str, &'a str);
-    let mut result = HashMap::<String, HashMap<String, String>>::new();
+    let mut result = ResolvedImports::new();
     let mut pending = HashMap::<Binding<'_>, Vec<(Binding<'_>, &str)>>::new();
-    let mut ready = Vec::new();
     for (file, items) in uses {
+        let mut direct = HashMap::new();
         let root = std::cell::OnceCell::new();
         for (name, spelling) in items {
             let Some(path) = spelling.as_deref() else {
@@ -378,7 +375,7 @@ fn module_imports(
             } else {
                 (file.as_str(), path.strip_prefix("self::").unwrap_or(path))
             };
-            let key = (file.as_str(), name.as_str());
+            let key = (file.as_str(), name.as_ref());
             let (prefix, rest) = path.split_once("::").unwrap_or((path, ""));
             if uses
                 .get(owner)
@@ -389,21 +386,31 @@ fn module_imports(
                     .or_default()
                     .push((key, rest));
             } else if let Some(target) = declared_path(index, owner, path) {
-                ready.push((key, target));
+                direct.insert(name.clone(), Box::from(target));
             }
         }
+        if !direct.is_empty() {
+            result.insert(file.clone(), direct);
+        }
     }
+    // Only modules that other bindings depend on need a worklist entry.
+    let mut ready: Vec<_> = pending
+        .keys()
+        .filter_map(|&key| {
+            let path = result.get(key.0)?.get(key.1)?;
+            Some((key, index.known_files.get(path.as_ref())?.as_str()))
+        })
+        .collect();
     // A binding depends on at most one leading name. Visit it once, in
     // dependency order. A cycle without a concrete file never becomes ready.
     while let Some((key, target)) = ready.pop() {
-        let (file, name) = key;
-        result
-            .entry(file.to_string())
-            .or_default()
-            .insert(name.to_string(), target.to_string());
         if let Some(users) = pending.remove(&key) {
             for (user, rest) in users {
                 if let Some(child) = declared_path(index, target, rest) {
+                    result
+                        .entry(user.0.to_owned())
+                        .or_default()
+                        .insert(user.1.into(), child.into());
                     ready.push((user, child));
                 }
             }

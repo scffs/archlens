@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
-pub(super) type ModuleImports = HashMap<String, Option<String>>;
+pub(super) type ModuleImports = HashMap<Box<str>, Option<Box<str>>>;
+pub(super) type ResolvedImports = HashMap<String, HashMap<Box<str>, Box<str>>>;
 
 // Group declarations by the number of segments they consume. Even for a
 // very long import we only probe actual declaration depths in this file.
@@ -37,7 +38,7 @@ pub struct RustModulePaths {
     pub(super) children: HashMap<String, Children>,
     relocated: HashMap<String, Option<String>>,
     // Only accessible by local paths, never via another workspace crate.
-    pub(super) imports: HashMap<String, HashMap<String, String>>,
+    pub(super) imports: ResolvedImports,
 }
 
 impl RustModulePaths {

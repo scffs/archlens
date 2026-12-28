@@ -22,6 +22,7 @@ pub(super) struct ReExportItem {
 pub(super) enum BindingScope {
     Local,
     File,
+    Restricted,
     Public,
 }
 
@@ -112,10 +113,6 @@ fn extract_rust(rel_path: &str, source: &str, roots: &HashSet<&str>) -> Result<F
             .next()
             .is_some_and(|first| roots.contains(first))
     });
-    // Duplicate uses no longer carry ordering information after alias resolution.
-    out.rust_refs.sort_unstable();
-    out.rust_refs.dedup();
-    out.rust_refs.shrink_to_fit();
     // Keep qualified references only for bindings that can still point
     // inside this workspace. Other paths are handled by rust_refs.
     let names: HashSet<_> = out
@@ -128,6 +125,38 @@ fn extract_rust(rel_path: &str, source: &str, roots: &HashSet<&str>) -> Result<F
             .first()
             .is_some_and(|name| names.contains(name.as_str()))
     });
+    // A sibling may use a restricted re-export even if this file has no
+    // children. Only prune private imports with no possible outside callers.
+    let leaf = out.rust_modules.is_empty() && out.rust_module_paths.is_empty();
+    let used: HashSet<_> = out
+        .scoped_paths
+        .iter()
+        .filter_map(|path| path.segments.first().map(String::as_str))
+        .chain(out.rust_refs.iter().filter_map(|r| {
+            r.specifier
+                .split("::")
+                .find(|part| !matches!(*part, "self" | "super" | "crate"))
+        }))
+        .filter(|name| names.contains(name))
+        .map(str::to_owned)
+        .collect();
+    for reference in &mut out.rust_refs {
+        let local = match reference.scope {
+            BindingScope::Public | BindingScope::Restricted => false,
+            BindingScope::File => leaf,
+            BindingScope::Local => true,
+        };
+        if local {
+            reference.local_binding = reference
+                .local_binding
+                .take()
+                .filter(|name| used.contains(name));
+        }
+    }
+    // Duplicate uses no longer carry ordering information after alias resolution.
+    out.rust_refs.sort_unstable();
+    out.rust_refs.dedup();
+    out.rust_refs.shrink_to_fit();
     out.scoped_paths.sort_unstable();
     out.scoped_paths.dedup();
     out.scoped_paths.shrink_to_fit();
@@ -388,10 +417,10 @@ fn collect_rust_use(
         .parent()
         .is_some_and(|parent| parent.kind() == "source_file")
     {
-        if visibility == Some("pub") {
-            BindingScope::Public
-        } else {
-            BindingScope::File
+        match visibility {
+            Some("pub") => BindingScope::Public,
+            Some(_) => BindingScope::Restricted,
+            None => BindingScope::File,
         }
     } else {
         BindingScope::Local
