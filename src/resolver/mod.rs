@@ -6,6 +6,7 @@ pub mod rust;
 mod dispatch;
 mod index;
 mod index_builder;
+mod module_paths;
 mod nuxt;
 mod web_defaults;
 
@@ -17,6 +18,7 @@ pub use self::index::{
     GoModuleInfo, ImportResolver, JsPackageInfo, PackageManifest, ProjectIndex, ResolveOutcome,
     RustCrateInfo, TsConfigInfo,
 };
+pub use self::module_paths::RustModulePaths;
 use crate::domain::model::{FileEdge, FileGraph, FileNode, ImportKind, ParsedFile};
 use crate::domain::projection::assign_auto_module_ids;
 pub use crate::paths::{join_posix, normalize_posix, parent_dir, path_is_under};

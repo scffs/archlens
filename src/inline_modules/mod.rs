@@ -117,6 +117,13 @@ impl Item<'_, '_> {
         }
     }
 
+    /// Keep a declared override even if its file cannot be scanned. Falling
+    /// back to the module name in that case would select a different file.
+    pub fn path_override(&self, file: &str, source: &str) -> Option<(String, Option<String>)> {
+        self.scope.path_value?;
+        Some((self.external_path(source)?, self.test_path(file, source)))
+    }
+
     /// Prefer the literal source location over the conventional module stem.
     pub fn test_path(&self, file: &str, source: &str) -> Option<String> {
         let Some(value) = self.scope.path_value else {

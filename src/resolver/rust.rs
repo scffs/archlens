@@ -3,6 +3,7 @@ use std::path::Path;
 
 use tree_sitter::{Node, Parser, Tree};
 
+use super::module_paths::RustModulePaths;
 use crate::domain::model::{ImportKind, RawImport};
 pub use crate::inline_modules::current_module_dir;
 use crate::paths::{join_posix, parent_dir, path_is_under};
@@ -18,6 +19,7 @@ pub(crate) struct AliasedReExport {
 
 #[derive(Debug, Default)]
 pub(crate) struct RustResolutionSymbols {
+    pub(crate) module_paths: Vec<(String, Option<String>)>,
     pub(crate) extra_decls: Vec<String>,
     pub(crate) local_bindings: HashSet<String>,
     pub(crate) aliased_reexports: Vec<AliasedReExport>,
@@ -27,6 +29,7 @@ pub(crate) struct RustResolutionSymbols {
 /// (concrete `type` aliases, `const`, `static`, `macro_rules!`) and aliased `pub use ... as Alias`
 /// entries without altering `ParsedFile::declarations` or `ParsedFile::raw_imports`.
 pub(crate) fn extract_rust_resolution_symbols(
+    file: &str,
     source: &str,
     imports: &[RawImport],
 ) -> RustResolutionSymbols {
@@ -37,18 +40,19 @@ pub(crate) fn extract_rust_resolution_symbols(
     {
         return RustResolutionSymbols::default();
     }
-    symbols_from_tree(parser.parse(source, None).as_ref(), source, imports)
+    symbols_from_tree(parser.parse(source, None).as_ref(), file, source, imports)
 }
 
 pub(crate) fn symbols_from_tree(
     tree: Option<&Tree>,
+    file: &str,
     source: &str,
     imports: &[RawImport],
 ) -> RustResolutionSymbols {
     let mut out = RustResolutionSymbols::default();
     if let Some(tree) = tree {
         let root = tree.root_node();
-        walk_resolution_symbols(root, source, &mut out);
+        walk_resolution_symbols(root, file, source, imports, &mut out);
         let local: HashSet<_> = imports
             .iter()
             .filter_map(|raw| raw.specifier.strip_prefix("self::"))
@@ -66,8 +70,35 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     source.get(node.byte_range()).unwrap_or("")
 }
 
-fn walk_resolution_symbols(container: Node<'_>, source: &str, out: &mut RustResolutionSymbols) {
+fn walk_resolution_symbols(
+    container: Node<'_>,
+    file: &str,
+    source: &str,
+    imports: &[RawImport],
+    out: &mut RustResolutionSymbols,
+) {
+    let active_modules = std::cell::OnceCell::new();
     let visit = |item: &crate::inline_modules::Item<'_, '_>| {
+        if item.node.kind() == "mod_item" {
+            if let Some((name, path)) = item.path_override(file, source) {
+                // Use the parser's active declarations, including test modules
+                // only when the caller asked to include them.
+                let active = active_modules.get_or_init(|| {
+                    imports
+                        .iter()
+                        .filter_map(|raw| {
+                            raw.specifier
+                                .strip_prefix("mod::")
+                                .map(|name| (raw.line, name))
+                        })
+                        .collect::<HashSet<_>>()
+                });
+                if active.contains(&(item.node.start_position().row + 1, name.as_str())) {
+                    out.module_paths.push((name, path));
+                }
+            }
+            return;
+        }
         if item.test_only {
             return;
         }
@@ -306,6 +337,52 @@ impl<'a> RustPathMatch<'a> {
     }
 }
 
+impl RustModulePaths {
+    // Follow declarations in source namespaces. Each hop consumes part of
+    // the import, including when a malformed module points back to itself.
+    fn resolve<'a>(
+        &self,
+        index: &ProjectIndex,
+        file: &str,
+        segments: &'a [&'a str],
+    ) -> Option<RustPathMatch<'a>> {
+        let mut current = file;
+        let mut tail = segments;
+        let mut redirected = self.uses_parent(file);
+        while let Some((name, rest)) = self.child(current, tail) {
+            let Some(target) = name.and_then(|path| index.known_files.get(path)) else {
+                return Some(RustPathMatch::UnresolvedLocal);
+            };
+            current = target;
+            redirected |= self.uses_parent(target);
+            tail = rest;
+        }
+        if redirected && tail.len() != segments.len() {
+            return Some(RustPathMatch::Module {
+                file: current.to_owned(),
+                tail,
+            });
+        }
+        None
+    }
+}
+
+fn module_match<'a>(
+    index: &ProjectIndex,
+    owner: Option<&str>,
+    base: &str,
+    segments: &'a [&'a str],
+) -> Option<RustPathMatch<'a>> {
+    if let Some(file) = owner {
+        let mapped = index.rust_module_paths.resolve(index, file, segments);
+        if mapped.is_some() || index.rust_module_paths.uses_parent(file) {
+            return mapped;
+        }
+    }
+    resolve_module_segments_with_tail(index, base, segments)
+        .map(|(file, tail)| RustPathMatch::Module { file, tail })
+}
+
 fn resolve_rust_path_core<'a>(
     index: &ProjectIndex,
     from_file: &str,
@@ -313,19 +390,21 @@ fn resolve_rust_path_core<'a>(
 ) -> RustPathMatch<'a> {
     match segments[0] {
         "crate" => {
-            let (src_dir, entry) = integration_test_crate_root(index, from_file).map_or_else(
+            let context = index
+                .rust_module_paths
+                .parent(from_file)
+                .unwrap_or(from_file);
+            let (src_dir, entry) = integration_test_crate_root(index, context).map_or_else(
                 || {
                     (
-                        crate_src_dir_for(index, from_file),
-                        crate_entry_file_for(index, from_file),
+                        crate_src_dir_for(index, context),
+                        crate_entry_file_for(index, context),
                     )
                 },
                 |(dir, main_file)| (dir, Some(main_file)),
             );
-            if let Some((file, tail)) =
-                resolve_module_segments_with_tail(index, &src_dir, &segments[1..])
-            {
-                return RustPathMatch::Module { file, tail };
+            if let Some(found) = module_match(index, entry.as_deref(), &src_dir, &segments[1..]) {
+                return found;
             }
             if let Some(entry) = entry {
                 return RustPathMatch::CrateEntry {
@@ -337,10 +416,8 @@ fn resolve_rust_path_core<'a>(
         }
         "self" => {
             let mod_dir = module_dir(index, from_file);
-            if let Some((file, tail)) =
-                resolve_module_segments_with_tail(index, &mod_dir, &segments[1..])
-            {
-                return RustPathMatch::Module { file, tail };
+            if let Some(found) = module_match(index, Some(from_file), &mod_dir, &segments[1..]) {
+                return found;
             }
             if index.known_files.contains(from_file) {
                 return RustPathMatch::SelfFile {
@@ -356,36 +433,43 @@ fn resolve_rust_path_core<'a>(
                 ups += 1;
             }
             let mut base = module_dir(index, from_file);
+            let mut parent = Some(from_file);
             for _ in 0..ups {
-                base = parent_dir(&base);
-            }
-            if let Some((file, tail)) =
-                resolve_module_segments_with_tail(index, &base, &segments[ups..])
-            {
-                return RustPathMatch::Module { file, tail };
-            }
-            // Parent module file itself (e.g. `use super::SharedType;`).
-            for candidate in [
-                format!("{base}.rs"),
-                join_posix(&base, "mod.rs"),
-                join_posix(&base, "lib.rs"),
-                join_posix(&base, "main.rs"),
-            ] {
-                if index.known_files.contains(&candidate) {
-                    return RustPathMatch::DirectFile {
-                        file: candidate,
-                        tail: &segments[ups..],
-                    };
+                parent = parent.and_then(|file| index.rust_module_paths.parent(file));
+                if let Some(file) = parent {
+                    base = module_dir(index, file);
+                } else {
+                    base = parent_dir(&base);
+                    parent = [
+                        format!("{base}.rs"),
+                        join_posix(&base, "mod.rs"),
+                        join_posix(&base, "lib.rs"),
+                        join_posix(&base, "main.rs"),
+                    ]
+                    .iter()
+                    .find_map(|path| index.known_files.get(path).map(String::as_str));
                 }
+            }
+            if let Some(found) = module_match(index, parent, &base, &segments[ups..]) {
+                return found;
+            }
+            if let Some(file) = parent {
+                return RustPathMatch::DirectFile {
+                    file: file.to_owned(),
+                    tail: &segments[ups..],
+                };
             }
             RustPathMatch::UnresolvedLocal
         }
         first => {
             if let Some(krate) = index.rust_crates.get(first) {
-                if let Some((file, tail)) =
-                    resolve_module_segments_with_tail(index, &krate.src_dir, &segments[1..])
-                {
-                    return RustPathMatch::Module { file, tail };
+                if let Some(found) = module_match(
+                    index,
+                    krate.lib_entry.as_deref().or(krate.bin_entry.as_deref()),
+                    &krate.src_dir,
+                    &segments[1..],
+                ) {
+                    return found;
                 }
                 if let Some(entry) = krate.lib_entry.clone().or_else(|| krate.bin_entry.clone()) {
                     return RustPathMatch::DirectFile {
@@ -404,11 +488,10 @@ fn resolve_rust_path_core<'a>(
                 // Other files directly under tests/ are independent binaries.
                 Some(_) if !local => return RustPathMatch::External(first),
                 Some(dir) => dir.to_owned(),
-                None => current_module_dir(from_file),
+                None => module_dir(index, from_file),
             };
-            if let Some((file, tail)) = resolve_module_segments_with_tail(index, &mod_dir, segments)
-            {
-                return RustPathMatch::Module { file, tail };
+            if let Some(found) = module_match(index, Some(from_file), &mod_dir, segments) {
+                return found;
             }
             if local {
                 return RustPathMatch::SelfFile {
@@ -594,6 +677,9 @@ pub(super) fn flat_test_dir<'a>(index: &ProjectIndex, file: &'a str) -> Option<&
 // Cargo treats tests/name.rs as a crate root, so its children are siblings
 // of the entry file, just as they are for tests/name/main.rs.
 fn module_dir(index: &ProjectIndex, file: &str) -> String {
+    if index.rust_module_paths.uses_parent(file) {
+        return parent_dir(file);
+    }
     flat_test_dir(index, file).map_or_else(|| current_module_dir(file), str::to_owned)
 }
 
@@ -649,7 +735,20 @@ fn resolve_reexport_symbol<'a>(
     named_target
 }
 
-fn resolve_mod_decl(index: &ProjectIndex, from_file: &str, mod_name: &str) -> ResolveOutcome {
+pub(super) fn resolve_mod_decl(
+    index: &ProjectIndex,
+    from_file: &str,
+    mod_name: &str,
+) -> ResolveOutcome {
+    if let Some(target) = index.rust_module_paths.declared(from_file, mod_name) {
+        return target
+            .as_ref()
+            .and_then(|path| index.known_files.get(path))
+            .map_or_else(
+                || ResolveOutcome::Unresolved(format!("mod {mod_name}")),
+                |path| ResolveOutcome::Internal(path.clone()),
+            );
+    }
     let mod_dir = module_dir(index, from_file);
     let primary_candidates = [
         join_posix(&mod_dir, &format!("{mod_name}.rs")),
@@ -688,10 +787,13 @@ fn crate_src_dir_for(index: &ProjectIndex, from_file: &str) -> String {
 }
 
 fn crate_entry_file_for(index: &ProjectIndex, from_file: &str) -> Option<String> {
-    if let Some(krate) = index.enclosing_rust_crate(from_file)
-        && let Some(entry) = krate.lib_entry.clone().or_else(|| krate.bin_entry.clone())
-    {
-        return Some(entry);
+    if let Some(krate) = index.enclosing_rust_crate(from_file) {
+        if krate.bin_entry.as_deref() == Some(from_file) {
+            return krate.bin_entry.clone();
+        }
+        if let Some(entry) = krate.lib_entry.as_ref().or(krate.bin_entry.as_ref()) {
+            return Some(entry.clone());
+        }
     }
     let src = crate_src_dir_for(index, from_file);
     [join_posix(&src, "lib.rs"), join_posix(&src, "main.rs")]
