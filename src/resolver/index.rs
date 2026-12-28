@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use crate::domain::model::{ParsedFile, RawImport};
 use crate::paths::path_is_under;
@@ -68,6 +69,14 @@ pub struct JsPackageInfo {
     pub entry_candidates: Vec<String>,
 }
 
+/// A package can publish thousands of entry points. Resolve each target
+/// on first use and share the result across callers in this project index.
+#[derive(Debug, Default)]
+pub struct JsPackageExport {
+    pub(super) targets: Vec<String>,
+    pub(super) resolved: OnceLock<ResolveOutcome>,
+}
+
 /// Parsed `tsconfig.json` / `jsconfig.json` path-mapping configuration.
 #[derive(Debug, Clone)]
 pub struct TsConfigInfo {
@@ -97,6 +106,8 @@ pub struct ProjectIndex {
     pub rust_crates: HashMap<String, RustCrateInfo>,
     pub rust_crates_by_dir: Vec<RustCrateInfo>,
     pub js_packages: HashMap<String, JsPackageInfo>,
+    /// Exact package exports, keyed by full specifier (e.g. `@app/core/ports`).
+    pub js_package_exports: HashMap<String, JsPackageExport>,
     pub tsconfigs: Vec<TsConfigInfo>,
     pub go_modules: Vec<GoModuleInfo>,
     pub python_roots: Vec<String>,

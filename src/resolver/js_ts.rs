@@ -9,12 +9,51 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::paths::{join_posix, normalize_rel_path};
-use crate::resolver::index::{JsPackageInfo, PackageManifest, TsConfigInfo};
+use crate::resolver::index::{
+    JsPackageExport, JsPackageInfo, PackageManifest, ProjectIndex, TsConfigInfo,
+};
 
-/// Load a `package.json` manifest for monorepo package detection and cross-package resolution.
+/// Load a package and its root entry candidates. Use [`ProjectIndex::build`] to
+/// resolve subpath exports against the files in the workspace.
 pub fn load_package_json(abs_path: &Path, dir: &str) -> Option<(PackageManifest, JsPackageInfo)> {
-    let raw = std::fs::read_to_string(abs_path).ok()?;
-    let json: Value = serde_json::from_str(&raw).ok()?;
+    package_info(&read_package_json(abs_path)?, dir)
+}
+
+fn read_package_json(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+pub(super) fn index_package_json(index: &mut ProjectIndex, path: &Path, dir: &str) {
+    let Some(json) = read_package_json(path) else {
+        return;
+    };
+    let Some((manifest, package)) = package_info(&json, dir) else {
+        return;
+    };
+    if let Some(exports) = json.get("exports").and_then(Value::as_object) {
+        for (key, value) in exports {
+            let Some(subpath) = key.strip_prefix("./") else {
+                continue;
+            };
+            if subpath.contains('*') {
+                continue;
+            }
+            let mut targets = Vec::new();
+            collect_export_entries(value, &mut targets);
+            let entry = JsPackageExport {
+                targets,
+                ..JsPackageExport::default()
+            };
+            index
+                .js_package_exports
+                .insert(format!("{}/{subpath}", package.name), entry);
+        }
+    }
+    index.packages.push(manifest);
+    index.js_packages.insert(package.name.clone(), package);
+}
+
+fn package_info(json: &Value, dir: &str) -> Option<(PackageManifest, JsPackageInfo)> {
     let name = json.get("name")?.as_str()?.to_string();
 
     let mut entry_candidates = Vec::new();
@@ -52,6 +91,11 @@ pub fn load_package_json(abs_path: &Path, dir: &str) -> Option<(PackageManifest,
 fn collect_export_entries(exports: &Value, out: &mut Vec<String>) {
     match exports {
         Value::String(s) => out.push(s.clone()),
+        Value::Array(entries) => {
+            for entry in entries {
+                collect_export_entries(entry, out);
+            }
+        }
         Value::Object(map) => {
             if let Some(dot) = map.get(".") {
                 collect_export_entries(dot, out);

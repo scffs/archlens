@@ -117,14 +117,22 @@ pub fn resolve_js_ts_import_with_aliases(
     // Resolve monorepo workspace package imports (`@scope/pkg` or `@scope/pkg/subpath`)
     let pkg_name = extract_npm_package_name(clean);
     if let Some(pkg) = index.js_packages.get(pkg_name) {
-        if clean == pkg_name {
-            for entry in &pkg.entry_candidates {
-                let candidate = join_posix(&pkg.dir, entry);
-                if let Some(found) = try_resolve_file_candidate(index, &candidate) {
-                    return ResolveOutcome::Internal(found);
-                }
-            }
-        } else if let Some(subpath) = clean.strip_prefix(&format!("{pkg_name}/")) {
+        if let Some(entry) = index.js_package_exports.get(clean) {
+            return entry
+                .resolved
+                .get_or_init(|| {
+                    entry
+                        .targets
+                        .iter()
+                        .find_map(|target| resolve_export_target(index, &pkg.dir, target))
+                        .unwrap_or_else(|| ResolveOutcome::Unresolved(clean.to_string()))
+                })
+                .clone();
+        }
+        if let Some(subpath) = clean
+            .strip_prefix(pkg_name)
+            .and_then(|tail| tail.strip_prefix('/'))
+        {
             for base in [
                 join_posix(&pkg.dir, subpath),
                 join_posix(&join_posix(&pkg.dir, "src"), subpath),
@@ -143,6 +151,27 @@ pub fn resolve_js_ts_import_with_aliases(
     }
 
     ResolveOutcome::External(pkg_name.to_string())
+}
+
+fn resolve_export_target(index: &ProjectIndex, dir: &str, target: &str) -> Option<ResolveOutcome> {
+    let path = target.strip_prefix("./")?;
+    if path
+        .split('/')
+        .any(|part| matches!(part, ".." | "node_modules"))
+    {
+        return None;
+    }
+    let candidate = join_posix(dir, path);
+    if is_non_code_asset(path) {
+        return Some(ResolveOutcome::External(format!("asset:{candidate}")));
+    }
+    try_resolve_file_candidate(index, &candidate)
+        .or_else(|| {
+            // A clean checkout may only contain the sources mirrored by dist.
+            let source = path.strip_prefix("dist/")?;
+            try_resolve_file_candidate(index, &join_posix(dir, &format!("src/{source}")))
+        })
+        .map(ResolveOutcome::Internal)
 }
 
 fn try_resolve_file_candidate(index: &ProjectIndex, candidate: &str) -> Option<String> {

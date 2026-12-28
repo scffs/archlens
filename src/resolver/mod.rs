@@ -15,8 +15,8 @@ use std::path::Path;
 
 pub(crate) use self::dispatch::BuiltinResolvers;
 pub use self::index::{
-    GoModuleInfo, ImportResolver, JsPackageInfo, PackageManifest, ProjectIndex, ResolveOutcome,
-    RustCrateInfo, TsConfigInfo,
+    GoModuleInfo, ImportResolver, JsPackageExport, JsPackageInfo, PackageManifest, ProjectIndex,
+    ResolveOutcome, RustCrateInfo, TsConfigInfo,
 };
 pub use self::module_paths::RustModulePaths;
 use crate::domain::model::{FileEdge, FileGraph, FileNode, ImportKind, ParsedFile};
