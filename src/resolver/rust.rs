@@ -447,12 +447,15 @@ fn module_match<'a>(
         .map(|(file, tail)| RustPathMatch::Module { file, tail })
 }
 
-pub(super) fn crate_root(index: &ProjectIndex, from_file: &str) -> (String, Option<String>) {
-    let context = index
-        .rust_module_paths
-        .parent(from_file)
-        .unwrap_or(from_file);
-    integration_test_crate_root(index, context).map_or_else(
+pub(super) fn crate_root(
+    index: &ProjectIndex,
+    from_file: &str,
+) -> Option<(String, Option<String>)> {
+    let context = match index.rust_module_paths.owner(from_file) {
+        Some(owner) => owner.root.as_deref()?,
+        None => from_file,
+    };
+    Some(integration_test_crate_root(index, context).map_or_else(
         || {
             (
                 crate_src_dir_for(index, context),
@@ -460,19 +463,20 @@ pub(super) fn crate_root(index: &ProjectIndex, from_file: &str) -> (String, Opti
             )
         },
         |(dir, main_file)| (dir, Some(main_file)),
-    )
+    ))
 }
 
 pub(super) fn parent_module<'a>(
     index: &'a ProjectIndex,
     from_file: &'a str,
     ups: usize,
-) -> (String, Option<&'a str>) {
+) -> Option<(String, Option<&'a str>)> {
     let mut base = module_dir(index, from_file);
     let mut parent = Some(from_file);
     for _ in 0..ups {
-        parent = parent.and_then(|file| index.rust_module_paths.parent(file));
-        if let Some(file) = parent {
+        if let Some(owner) = parent.and_then(|file| index.rust_module_paths.owner(file)) {
+            let file = owner.parent.as_deref()?;
+            parent = Some(file);
             base = module_dir(index, file);
         } else {
             base = parent_dir(&base);
@@ -486,7 +490,7 @@ pub(super) fn parent_module<'a>(
             .find_map(|path| index.known_files.get(path).map(String::as_str));
         }
     }
-    (base, parent)
+    Some((base, parent))
 }
 
 #[derive(Clone, Copy)]
@@ -559,7 +563,9 @@ fn resolve_rust_path_core<'a>(
 ) -> RustPathMatch<'a> {
     match segments[0] {
         "crate" => {
-            let (src_dir, entry) = crate_root(index, from_file);
+            let Some((src_dir, entry)) = crate_root(index, from_file) else {
+                return RustPathMatch::UnresolvedLocal;
+            };
             if let Some(found) =
                 local_module_match(index, entry.as_deref(), &src_dir, &segments[1..], lookup)
             {
@@ -593,7 +599,9 @@ fn resolve_rust_path_core<'a>(
             while ups < segments.len() && segments[ups] == "super" {
                 ups += 1;
             }
-            let (base, parent) = parent_module(index, from_file, ups);
+            let Some((base, parent)) = parent_module(index, from_file, ups) else {
+                return RustPathMatch::UnresolvedLocal;
+            };
             if let Some(found) = local_module_match(index, parent, &base, &segments[ups..], lookup)
             {
                 return found;

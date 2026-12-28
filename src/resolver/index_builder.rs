@@ -112,6 +112,7 @@ impl ProjectIndex {
                 self.rust_module_paths.link(file, name, path);
             }
         }
+        self.rust_module_paths.connect_roots();
     }
 
     // The unused-export scan only needs re-export entries for modules.
@@ -356,7 +357,7 @@ fn module_imports(index: &ProjectIndex, uses: &HashMap<String, ModuleImports>) -
             };
             let (owner, path) = if let Some(path) = path.strip_prefix("crate::") {
                 let Some(entry) = root
-                    .get_or_init(|| rust::crate_root(index, file).1)
+                    .get_or_init(|| rust::crate_root(index, file).and_then(|(_, entry)| entry))
                     .as_ref()
                     .and_then(|entry| index.known_files.get(entry))
                 else {
@@ -368,7 +369,7 @@ fn module_imports(index: &ProjectIndex, uses: &HashMap<String, ModuleImports>) -
                     .split("::")
                     .take_while(|part| matches!(*part, "super"))
                     .count();
-                let Some(parent) = rust::parent_module(index, file, ups).1 else {
+                let Some((_, Some(parent))) = rust::parent_module(index, file, ups) else {
                     continue;
                 };
                 (parent, path.trim_start_matches("super::"))
