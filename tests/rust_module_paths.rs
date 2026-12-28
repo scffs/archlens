@@ -346,3 +346,23 @@ fn binary_and_library_roots_can_map_the_same_name_independently() {
     assert_eq!(targets(&report, "src/lib.rs"), ["src/public/lib_api.rs"]);
     assert_eq!(targets(&report, "src/main.rs"), ["src/private/bin_api.rs"]);
 }
+
+#[test]
+fn an_unresolved_self_path_in_a_redirected_file_is_still_a_diagnostic() {
+    let root = project(&[
+        ("src/lib.rs", r#"#[path = "real/values.rs"] mod api;"#),
+        ("src/real/values.rs", "use self::missing::T;"),
+        ("src/real/missing.rs", "pub struct T;"),
+    ]);
+    let mut config = AnalysisConfig::new(root.path());
+    config.git.enabled = false;
+    let report = analyze(&config).unwrap();
+    let values = report
+        .file_graph
+        .files
+        .iter()
+        .find(|f| f.path == "src/real/values.rs")
+        .unwrap();
+    assert_eq!(values.unresolved_imports, ["self::missing::T"]);
+    assert_eq!(targets(&report, "src/real/values.rs"), [] as [&str; 0]);
+}
