@@ -97,6 +97,8 @@ pub struct ProjectIndex {
     pub rust_crates: HashMap<String, RustCrateInfo>,
     pub rust_crates_by_dir: Vec<RustCrateInfo>,
     pub js_packages: HashMap<String, JsPackageInfo>,
+    /// Resolution of exact package exports, keyed by full specifier (e.g. `@app/core/ports`).
+    pub js_package_exports: HashMap<String, ResolveOutcome>,
     pub tsconfigs: Vec<TsConfigInfo>,
     pub go_modules: Vec<GoModuleInfo>,
     pub python_roots: Vec<String>,

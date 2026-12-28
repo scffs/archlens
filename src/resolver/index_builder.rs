@@ -194,12 +194,7 @@ impl ProjectIndex {
                         index.rust_crates_by_dir.push(crate_info);
                     }
                 }
-                "package.json" => {
-                    if let Some((manifest, js_pkg)) = js_ts::load_package_json(path, &dir) {
-                        index.packages.push(manifest);
-                        index.js_packages.insert(js_pkg.name.clone(), js_pkg);
-                    }
-                }
+                "package.json" => js_ts::index_package_json(&mut index, path, &dir),
                 "tsconfig.json" | "jsconfig.json" | "tsconfig.app.json" => {
                     if let Some(tsconfig) = js_ts::load_tsconfig(root, path, &dir) {
                         tsconfig_entries.push((tsconfig_name_priority(file_name), tsconfig));
